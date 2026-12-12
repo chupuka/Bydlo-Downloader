@@ -13,6 +13,7 @@ pub const BORDER_STRONG: Color32 = Color32::from_rgba_unmultiplied_const(255, 25
 pub const TEXT: Color32 = Color32::from_rgb(0xEB, 0xEB, 0xEB);
 pub const WEAK_TEXT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 165);
 pub const ACCENT: Color32 = Color32::from_rgb(0x7C, 0x9E, 0xFF);
+pub const SECONDARY_ACCENT: Color32 = Color32::from_rgb(0x4F, 0x46, 0xE5);
 pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xA8, 0xC0, 0xFF);
 pub const ACCENT_DARK: Color32 = Color32::from_rgb(0x3D, 0x55, 0x9E);
 pub const DOT_OK: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
@@ -186,7 +187,7 @@ fn lift_to_readable(color: Color32) -> Color32 {
     lerp_color(color, Color32::WHITE, high)
 }
 
-pub fn dominant_accent(rgba: &[u8]) -> Color32 {
+fn best_accent(rgba: &[u8], exclude: Option<usize>) -> Option<Color32> {
     #[derive(Clone, Copy, Default)]
     struct Bin {
         weight: f32,
@@ -197,7 +198,7 @@ pub fn dominant_accent(rgba: &[u8]) -> Color32 {
     }
     let total = rgba.len() / 4;
     if total == 0 {
-        return ACCENT;
+        return None;
     }
     let step = total.div_ceil(4096).max(1);
     let mut bins = [Bin::default(); 24];
@@ -221,11 +222,17 @@ pub fn dominant_accent(rgba: &[u8]) -> Color32 {
         bin.b += pixel[2] as f32 * weight;
     }
     if sampled == 0 {
-        return ACCENT;
+        return None;
     }
     let min_group = sampled as f32 * 0.0125;
     let mut best: Option<(usize, f32, f32)> = None;
-    for index in 0..24 {
+    for index in 0..24usize {
+        if let Some(excluded) = exclude {
+            let distance = index.abs_diff(excluded).min(24 - index.abs_diff(excluded));
+            if distance < 4 {
+                continue;
+            }
+        }
         let center = bins[index];
         if center.weight <= 0.0 {
             continue;
@@ -251,15 +258,13 @@ pub fn dominant_accent(rgba: &[u8]) -> Color32 {
             best = Some((index, score, center.weight));
         }
     }
-    let Some((index, _, _)) = best else {
-        return ACCENT;
-    };
+    let (index, _, _) = best?;
     let center = bins[index];
     let left = bins[(index + 23) % 24];
     let right = bins[(index + 1) % 24];
     let weight = center.weight + 0.6 * (left.weight + right.weight);
     if weight <= 0.0 {
-        return ACCENT;
+        return None;
     }
     let channel = |sum: f32| (sum / weight).round().clamp(0.0, 255.0) as u8;
     let (hue, saturation, value) = rgb_to_hsv(
@@ -267,11 +272,22 @@ pub fn dominant_accent(rgba: &[u8]) -> Color32 {
         channel(center.g + 0.6 * left.g + 0.6 * right.g),
         channel(center.b + 0.6 * left.b + 0.6 * right.b),
     );
-    lift_to_readable(hsv_to_color(
+    Some(lift_to_readable(hsv_to_color(
         hue,
         saturation.clamp(0.45, 1.0),
         value.clamp(0.55, 1.0),
-    ))
+    )))
+}
+
+pub fn accent_pair(rgba: &[u8]) -> (Color32, Color32) {
+    let Some(primary) = best_accent(rgba, None) else {
+        return (ACCENT, SECONDARY_ACCENT);
+    };
+    let (hue, _, _) = rgb_to_hsv(primary.r(), primary.g(), primary.b());
+    let primary_bin = ((hue / 15.0) as usize) % 24;
+    let secondary =
+        best_accent(rgba, Some(primary_bin)).unwrap_or_else(|| complementary(primary));
+    (primary, secondary)
 }
 
 pub fn complementary(accent: Color32) -> Color32 {

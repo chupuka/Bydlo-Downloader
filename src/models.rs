@@ -125,6 +125,7 @@ pub struct DownloadTask {
     pub duration_secs: Option<u64>,
     pub texture: Option<egui::TextureHandle>,
     pub accent: egui::Color32,
+    pub secondary_accent: egui::Color32,
 }
 
 impl DownloadTask {
@@ -152,6 +153,7 @@ impl DownloadTask {
             duration_secs: None,
             texture: None,
             accent: crate::theme::ACCENT,
+            secondary_accent: crate::theme::SECONDARY_ACCENT,
         }
     }
 }

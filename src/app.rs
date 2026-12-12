@@ -12,12 +12,12 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::models::{CookiesSource, DownloadSpec, DownloadTask, MediaInfo, Preset, TaskStatus, WorkerEvent};
 use crate::theme::{
-    ACCENT, BG, BORDER, DANGER, DOT_BAD, DOT_OK, PANEL, SUCCESS, WARNING, WEAK_TEXT,
-    lerp_color,
+    ACCENT, BG, BORDER, DANGER, DOT_BAD, DOT_OK, PANEL, SECONDARY_ACCENT, SUCCESS, WARNING,
+    WEAK_TEXT, lerp_color,
 };
 use crate::widgets::{
     ProgressBar, animated_accent, animated_button, animated_button_width, animated_button_with_rect, app_logo,
-    animated_color, card, card_with_status, cover_image, paint_cover_backdrop, paint_window_glow,
+    LiquidBackground, animated_color, card, card_with_status, cover_image, paint_cover_backdrop,
     pill, placeholder_line, progress_bar, proxy_checkbox, segmented_control, shimmer_placeholder,
     short_path, short_text, speed_wave, static_placeholder, status_dot,
 };
@@ -77,6 +77,9 @@ pub struct BydloApp {
     url_changed_at: Instant,
     target_accent: Color32,
     media_accent: Color32,
+    target_secondary_accent: Color32,
+    media_secondary_accent: Color32,
+    liquid_bg: LiquidBackground,
     media_thumbnail_pending: bool,
     media_thumbnail_since: Option<Instant>,
     task_entrance_seen: HashSet<u64>,
@@ -206,17 +209,18 @@ fn blurred_cover(img: &image::DynamicImage) -> egui::ColorImage {
     egui::ColorImage::new([48, 48], pixels)
 }
 
-fn decode_thumbnail(bytes: &[u8], ctx: &egui::Context, url: &str) -> Option<(TextureHandle, Color32, TextureHandle)> {
+fn decode_thumbnail(bytes: &[u8], ctx: &egui::Context, url: &str) -> Option<(TextureHandle, Color32, Color32, TextureHandle)> {
     let img = image::load_from_memory(bytes).ok()?;
     let img = img.thumbnail(336, 189);
     let rgba = img.to_rgba8();
-    let accent = theme::dominant_accent(rgba.as_raw());
+    let (accent, secondary_accent) = theme::accent_pair(rgba.as_raw());
     let size = [rgba.width() as usize, rgba.height() as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     let blur_image = blurred_cover(&img);
     Some((
         ctx.load_texture(format!("thumb-{url}"), image, egui::TextureOptions::default()),
         accent,
+        secondary_accent,
         ctx.load_texture(format!("thumb-blur-{url}"), blur_image, egui::TextureOptions::default()),
     ))
 }
@@ -301,6 +305,9 @@ impl BydloApp {
             url_changed_at: Instant::now(),
             target_accent: ACCENT,
             media_accent: ACCENT,
+            target_secondary_accent: SECONDARY_ACCENT,
+            media_secondary_accent: SECONDARY_ACCENT,
+            liquid_bg: LiquidBackground::new(),
             media_thumbnail_pending: false,
             media_thumbnail_since: None,
             task_entrance_seen: HashSet::new(),
@@ -331,6 +338,8 @@ impl BydloApp {
     fn reset_media_accent(&mut self) {
         self.target_accent = ACCENT;
         self.media_accent = ACCENT;
+        self.target_secondary_accent = SECONDARY_ACCENT;
+        self.media_secondary_accent = SECONDARY_ACCENT;
     }
 
     fn clear_media_textures(&mut self) {
@@ -338,7 +347,7 @@ impl BydloApp {
         self.media_blur_texture = None;
     }
 
-    fn fill_tasks_from_preview(&mut self, url: &str, info: Option<MediaInfo>, accent: Option<Color32>) -> Vec<u64> {
+    fn fill_tasks_from_preview(&mut self, url: &str, info: Option<MediaInfo>, accent: Option<(Color32, Color32)>) -> Vec<u64> {
         let texture = self.media_texture.clone();
         let mut changed: Vec<u64> = Vec::new();
         for task in self.tasks.iter_mut() {
@@ -364,8 +373,9 @@ impl BydloApp {
                 }
                 task.texture = Some(texture.clone());
             }
-            if let Some(accent) = accent {
+            if let Some((accent, secondary_accent)) = accent {
                 task.accent = accent;
+                task.secondary_accent = secondary_accent;
             }
         }
         changed
@@ -510,7 +520,7 @@ impl BydloApp {
                             &url,
                             Some(info.clone()),
                             if self.media_texture.is_some() {
-                                Some(self.media_accent)
+                                Some((self.media_accent, self.media_secondary_accent))
                             } else {
                                 None
                             },
@@ -524,11 +534,13 @@ impl BydloApp {
                 WorkerEvent::ThumbnailBytes { url, bytes } => {
                     if url == self.media_url {
                         match decode_thumbnail(&bytes, ctx, &url) {
-                            Some((texture, accent, blur)) => {
+                            Some((texture, accent, secondary_accent, blur)) => {
                                 self.media_texture = Some(texture);
                                 self.media_blur_texture = Some(blur);
                                 self.media_accent = accent;
                                 self.target_accent = accent;
+                                self.media_secondary_accent = secondary_accent;
+                                self.target_secondary_accent = secondary_accent;
                                 self.media_thumbnail_pending = false;
                                 self.media_thumbnail_since = None;
                                 ctx.animate_value_with_time(
@@ -539,7 +551,7 @@ impl BydloApp {
                                 let changed = self.fill_tasks_from_preview(
                                     &url,
                                     self.media_info.clone(),
-                                    Some(accent),
+                                    Some((accent, secondary_accent)),
                                 );
                                 self.seed_task_cover_fades(ctx, &changed);
                             }
@@ -725,6 +737,7 @@ impl BydloApp {
             }
             task.texture = self.media_texture.clone();
             task.accent = self.media_accent;
+            task.secondary_accent = self.media_secondary_accent;
         }
         self.tasks.push(task);
         let handle = worker::spawn_download(&self.runtime, self.tx.clone(), ctx.clone(), spec);
@@ -765,6 +778,7 @@ impl BydloApp {
         let duration_secs = old.duration_secs;
         let texture = old.texture.clone();
         let accent = old.accent;
+        let secondary_accent = old.secondary_accent;
         if let Err(e) = std::fs::create_dir_all(&dest_dir) {
             self.status_line = format!("Не удалось создать папку сохранения: {e}");
             return;
@@ -784,6 +798,7 @@ impl BydloApp {
         task.duration_secs = duration_secs;
         task.texture = texture;
         task.accent = accent;
+        task.secondary_accent = secondary_accent;
         self.tasks.push(task);
         let handle = worker::spawn_retry_download(&self.runtime, self.tx.clone(), ctx.clone(), spec);
         self.handles.insert(new_id, handle);
@@ -1556,6 +1571,12 @@ impl eframe::App for BydloApp {
         self.check_url_for_preview(ui.ctx());
         let animated = animated_accent(ui.ctx(), self.target_accent);
         theme::apply_accent_if_changed(ui.ctx(), animated);
+        let animated_secondary = animated_color(
+            ui.ctx(),
+            Id::unique("secondary-accent"),
+            self.target_secondary_accent,
+            0.35,
+        );
         self.ui_titlebar(ui);
         if self.logs_open {
             self.show_logs_panel(ui);
@@ -1572,7 +1593,7 @@ impl eframe::App for BydloApp {
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
-                paint_window_glow(ui, ui.max_rect(), theme::current_accent(ui.ctx()), self.effects_enabled);
+                self.liquid_bg.paint(ui, ui.max_rect(), animated, animated_secondary, self.effects_enabled);
                 if let Some(blur) = &self.media_blur_texture {
                     paint_cover_backdrop(ui, ui.max_rect(), blur, self.effects_enabled);
                 }

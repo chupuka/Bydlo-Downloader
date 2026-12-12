@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use egui::{
     Align2, Button, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Image, Margin, Mesh,
     Rect, RichText, Role, Sense, Stroke, StrokeKind, TextureHandle, TextureId, Ui, Vec2,
@@ -6,7 +8,7 @@ use egui::{
 
 use crate::theme::{
     BORDER, BORDER_STRONG, CARD, CARD_ALT, GRAIN_SIZE, TEXT, WEAK_TEXT, accent_dark, accent_light,
-    card_frame, complementary, current_accent, grain_texture, lerp_color,
+    card_frame, current_accent, grain_texture, lerp_color,
 };
 
 pub fn animated_button_width(ui: &Ui, text: &str) -> f32 {
@@ -554,77 +556,98 @@ pub fn card_with_status(accent: Color32, status: Color32, effects: bool) -> Card
     Card::with_status(accent, status, effects)
 }
 
-pub fn paint_window_glow(ui: &Ui, rect: Rect, accent: Color32, effects: bool) {
-    if rect.width() < 48.0 || rect.height() < 48.0 {
-        return;
+const LIQUID_W: usize = 96;
+const LIQUID_H: usize = 64;
+const LIQUID_BASE: (f32, f32, f32) = (13.0, 14.0, 19.0);
+
+fn liquid_mix(base: f32, over: f32, t: f32) -> f32 {
+    base + (over - base) * t
+}
+
+fn liquid_image(primary: Color32, secondary: Color32, time: f32) -> egui::ColorImage {
+    let t = time * 0.14;
+    let p = (primary.r() as f32, primary.g() as f32, primary.b() as f32);
+    let s = (secondary.r() as f32, secondary.g() as f32, secondary.b() as f32);
+    let mut pixels: Vec<Color32> = Vec::with_capacity(LIQUID_W * LIQUID_H);
+    for y in 0..LIQUID_H {
+        let v = y as f32 / (LIQUID_H - 1) as f32;
+        for x in 0..LIQUID_W {
+            let u = x as f32 / (LIQUID_W - 1) as f32;
+            let wx = u + 0.16 * (v * 9.42 + t * 1.9).sin() + 0.10 * ((u + v) * 16.0 - t * 1.3).sin();
+            let wy = v + 0.16 * (u * 8.17 - t * 1.6).cos() + 0.10 * ((u - v) * 12.0 + t * 1.1).sin();
+            let field1 = (wx * 12.57 + t * 2.3 + 1.7 * (wy * 9.42 - t * 1.4).sin()).sin();
+            let field2 = (wy * 10.68 - t * 1.9 + 1.7 * (wx * 8.17 + t * 1.2).cos()).sin();
+            let i1 = smooth01(0.5 + 0.5 * field1).powf(1.4);
+            let i2 = smooth01(0.5 + 0.5 * field2).powf(1.4);
+            let mut r = LIQUID_BASE.0;
+            let mut g = LIQUID_BASE.1;
+            let mut b = LIQUID_BASE.2;
+            r = liquid_mix(r, p.0, i1 * 0.28);
+            g = liquid_mix(g, p.1, i1 * 0.28);
+            b = liquid_mix(b, p.2, i1 * 0.28);
+            r = liquid_mix(r, s.0, i2 * 0.22);
+            g = liquid_mix(g, s.1, i2 * 0.22);
+            b = liquid_mix(b, s.2, i2 * 0.22);
+            let dx = (u - 0.5) * 1.6;
+            let dy = v - 0.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let shade = 1.0 - 0.45 * smooth01((dist - 0.42) / 0.65);
+            let channel = |value: f32| (value * shade).round().clamp(0.0, 255.0) as u8;
+            pixels.push(Color32::from_rgb(channel(r), channel(g), channel(b)));
+        }
     }
-    let time = if effects {
-        ui.ctx().input(|i| i.time as f32)
-    } else {
-        0.0
-    };
-    let indigo = Color32::from_rgb(70, 52, 168);
-    let orbs = [
-        (
-            accent,
-            35.0,
-            (0.30, 0.12),
-            (0.10, 0.06),
-            (0.11, 0.17),
-            (0.55, 0.65),
-            0.0,
-        ),
-        (
-            complementary(accent),
-            25.0,
-            (0.78, 0.30),
-            (-0.08, 0.08),
-            (0.13, 0.09),
-            (0.48, 0.55),
-            2.1,
-        ),
-        (
-            indigo,
-            22.0,
-            (0.55, 0.85),
-            (0.06, -0.05),
-            (0.07, 0.12),
-            (0.50, 0.55),
-            4.0,
-        ),
-    ];
-    let painter = ui.painter();
-    for (color, alpha, base, drift, freq, radius, phase) in orbs {
-        let center = pos2(
-            rect.left()
-                + rect.width() * (base.0 + drift.0 * (time * freq.0 + phase).sin()),
-            rect.top()
-                + rect.height() * (base.1 + drift.1 * (time * freq.1 + phase * 1.7).cos()),
-        );
-        let radius_x = rect.width() * radius.0;
-        let radius_y = rect.height() * radius.1;
-        let nx = ((rect.width() / 36.0).ceil() as usize).clamp(20, 40);
-        let ny = ((rect.height() / 36.0).ceil() as usize).clamp(12, 28);
-        let mesh = grid_mesh(rect, nx, ny, |pos| {
-            let dx = (pos.x - center.x) / radius_x;
-            let dy = (pos.y - center.y) / radius_y;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let falloff = (1.0 - distance).clamp(0.0, 1.0);
-            with_alpha(color, alpha * falloff * falloff)
-        });
-        painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+    egui::ColorImage::new([LIQUID_W, LIQUID_H], pixels)
+}
+
+pub struct LiquidBackground {
+    texture: Option<TextureHandle>,
+    last_update: Instant,
+}
+
+impl Default for LiquidBackground {
+    fn default() -> Self {
+        Self::new()
     }
-    let pattern_nx = ((rect.width() / 12.0).ceil() as usize).clamp(60, 120);
-    let pattern_ny = ((rect.height() / 12.0).ceil() as usize).clamp(36, 80);
-    let pattern = grid_mesh(rect, pattern_nx, pattern_ny, |pos| {
-        let cell = 26.0f32;
-        let dx = ((pos.x - rect.left()) % cell + cell) % cell - cell * 0.5;
-        let dy = ((pos.y - rect.top()) % cell + cell) % cell - cell * 0.5;
-        let distance = (dx * dx + dy * dy).sqrt();
-        let falloff = smooth01(1.0 - distance / 2.4);
-        with_alpha(Color32::WHITE, 9.0 * falloff)
-    });
-    painter.add(egui::Shape::Mesh(std::sync::Arc::new(pattern)));
+}
+
+impl LiquidBackground {
+    pub fn new() -> Self {
+        Self {
+            texture: None,
+            last_update: Instant::now(),
+        }
+    }
+
+    pub fn paint(&mut self, ui: &Ui, rect: Rect, primary: Color32, secondary: Color32, effects: bool) {
+        if rect.width() < 48.0 || rect.height() < 48.0 {
+            return;
+        }
+        let painter = ui.painter();
+        if effects {
+            let now = Instant::now();
+            if self.texture.is_none() || now.duration_since(self.last_update) >= Duration::from_millis(33) {
+                let time = ui.ctx().input(|i| i.time as f32);
+                let image = liquid_image(primary, secondary, time);
+                match &mut self.texture {
+                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.texture = Some(
+                            ui.ctx()
+                                .load_texture("liquid", image, egui::TextureOptions::LINEAR),
+                        );
+                    }
+                }
+                self.last_update = now;
+            }
+            if let Some(texture) = &self.texture {
+                painter.image(
+                    texture.id(),
+                    rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
     if effects {
         let grain = grain_texture(ui.ctx());
         painter.image(
@@ -639,6 +662,7 @@ pub fn paint_window_glow(ui: &Ui, rect: Rect, accent: Color32, effects: bool) {
             ),
             Color32::WHITE,
         );
+    }
     }
 }
 
