@@ -1,0 +1,197 @@
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    BestMp4,
+    FullHd60,
+    AudioOnly,
+    Original,
+}
+
+impl Preset {
+    pub fn all() -> [Preset; 4] {
+        [
+            Preset::BestMp4,
+            Preset::FullHd60,
+            Preset::AudioOnly,
+            Preset::Original,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::BestMp4 => "Лучшее видео MP4",
+            Preset::FullHd60 => "1080p60",
+            Preset::AudioOnly => "Только аудио (макс. качество)",
+            Preset::Original => "Оригинал без перекодирования",
+        }
+    }
+
+    pub fn args(self) -> Vec<String> {
+        match self {
+            Preset::BestMp4 => vec![
+                "-f".to_string(),
+                "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b".to_string(),
+                "--merge-output-format".to_string(),
+                "mp4".to_string(),
+            ],
+            Preset::FullHd60 => vec![
+                "-f".to_string(),
+                "bv*[height<=1080][fps<=60][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b".to_string(),
+                "--merge-output-format".to_string(),
+                "mp4".to_string(),
+            ],
+            Preset::AudioOnly => vec!["-x".to_string(), "--audio-quality".to_string(), "0".to_string()],
+            Preset::Original => vec![
+                "-f".to_string(),
+                "bv*+ba/b".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CookiesSource {
+    None,
+    Chrome,
+    Edge,
+    File(PathBuf),
+}
+
+impl CookiesSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CookiesSource::None => "Без кук",
+            CookiesSource::Chrome => "Chrome",
+            CookiesSource::Edge => "Edge",
+            CookiesSource::File(_) => "Файл cookies.txt",
+        }
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        match self {
+            CookiesSource::None => Vec::new(),
+            CookiesSource::Chrome => vec!["--cookies-from-browser".to_string(), "chrome".to_string()],
+            CookiesSource::Edge => vec!["--cookies-from-browser".to_string(), "edge".to_string()],
+            CookiesSource::File(path) => vec!["--cookies".to_string(), path.to_string_lossy().into_owned()],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaInfo {
+    pub title: String,
+    pub channel: String,
+    pub duration_secs: Option<u64>,
+    pub thumbnail_url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStatus {
+    Running,
+    Merging,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled)
+    }
+}
+
+#[derive(Clone)]
+pub struct DownloadTask {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub preset_label: &'static str,
+    pub dest_dir: PathBuf,
+    pub status: TaskStatus,
+    pub stage: String,
+    pub percent: f32,
+    pub speed: String,
+    pub size_text: String,
+    pub eta: String,
+    pub output_path: Option<PathBuf>,
+    pub error: String,
+    pub channel: String,
+    pub duration_secs: Option<u64>,
+    pub texture: Option<egui::TextureHandle>,
+}
+
+impl DownloadTask {
+    pub fn new(id: u64, url: String, preset: Preset, dest_dir: PathBuf) -> Self {
+        Self {
+            id,
+            url: url.clone(),
+            title: url,
+            preset_label: preset.label(),
+            dest_dir,
+            status: TaskStatus::Running,
+            stage: "Скачивание".to_string(),
+            percent: 0.0,
+            speed: String::new(),
+            size_text: String::new(),
+            eta: String::new(),
+            output_path: None,
+            error: String::new(),
+            channel: String::new(),
+            duration_secs: None,
+            texture: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DownloadSpec {
+    pub id: u64,
+    pub url: String,
+    pub preset: Preset,
+    pub proxy: Option<String>,
+    pub cookies: CookiesSource,
+    pub dest_dir: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub enum WorkerEvent {
+    YtVersion(Option<String>),
+    FfmpegVersion(Option<String>),
+    YtUpdating(bool),
+    FfmpegUpdating(bool),
+    Log(String),
+    TaskProgress {
+        id: u64,
+        percent: f32,
+        speed: String,
+        downloaded: String,
+        total: String,
+        eta: String,
+    },
+    TaskStage {
+        id: u64,
+        stage: String,
+    },
+    TaskDestination {
+        id: u64,
+        path: PathBuf,
+    },
+    TaskFinished {
+        id: u64,
+        success: bool,
+        message: String,
+    },
+    MediaInfo {
+        url: String,
+        info: MediaInfo,
+    },
+    ThumbnailBytes {
+        url: String,
+        bytes: Vec<u8>,
+    },
+    MediaInfoFailed {
+        url: String,
+        message: String,
+    },
+}

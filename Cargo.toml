@@ -1,0 +1,24 @@
+[package]
+name = "bydlo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard"] }
+egui = "0.38"
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "macros"] }
+rfd = "0.17"
+arboard = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = "0.25"
+serde_json = "1"
+futures-util = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects"] }
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

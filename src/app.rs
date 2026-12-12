@@ -1,0 +1,1144 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use egui::{
+    CentralPanel, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Image, Key, Margin,
+    Panel, PointerButton, Pos2, Rect, ResizeDirection, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextEdit, TextureHandle, Ui, ViewportCommand, pos2, vec2,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
+
+use crate::models::{CookiesSource, DownloadSpec, DownloadTask, MediaInfo, Preset, TaskStatus, WorkerEvent};
+use crate::theme::{
+    ACCENT, ACCENT_DARK, BG, BORDER, DANGER, DOT_BAD, DOT_OK, PANEL, SUCCESS, WARNING, WEAK_TEXT,
+    card_frame, lerp_color,
+};
+use crate::widgets::{
+    animated_button, animated_button_width, animated_button_with_rect, pill, progress_bar,
+    short_text, status_dot,
+};
+use crate::{theme, tools, worker};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+enum TaskAction {
+    Cancel(u64),
+    Remove(u64),
+    OpenFolder(PathBuf),
+}
+
+pub struct BydloApp {
+    runtime: Runtime,
+    tx: Sender<WorkerEvent>,
+    rx: Receiver<WorkerEvent>,
+    yt_version: String,
+    ffmpeg_version: String,
+    update_yt_busy: bool,
+    update_ffmpeg_busy: bool,
+    url: String,
+    preset: Preset,
+    proxy_enabled: bool,
+    proxy: String,
+    dest_dir: PathBuf,
+    tasks: Vec<DownloadTask>,
+    handles: HashMap<u64, tokio::task::AbortHandle>,
+    next_id: u64,
+    logs: Vec<String>,
+    logs_open: bool,
+    status_line: String,
+    maximized: bool,
+    last_bar_click: Option<(f64, Pos2)>,
+    yt_found: Option<bool>,
+    ffmpeg_found: Option<bool>,
+    cookies: CookiesSource,
+    content_width: f32,
+    media_url: String,
+    media_info: Option<MediaInfo>,
+    media_texture: Option<TextureHandle>,
+    media_fetching: bool,
+    media_handle: Option<tokio::task::AbortHandle>,
+    url_seen: String,
+    url_changed_at: Instant,
+}
+
+fn default_download_dir() -> PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        return PathBuf::from(profile).join("Downloads");
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn clipboard_url() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let text = clipboard.get_text().ok()?;
+    let trimmed = text.trim().to_string();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn status_color(status: TaskStatus) -> Color32 {
+    match status {
+        TaskStatus::Running => ACCENT,
+        TaskStatus::Merging => WARNING,
+        TaskStatus::Done => SUCCESS,
+        TaskStatus::Failed => DANGER,
+        TaskStatus::Cancelled => WEAK_TEXT,
+    }
+}
+
+fn status_text(task: &DownloadTask) -> String {
+    match task.status {
+        TaskStatus::Running => {
+            if task.stage.is_empty() {
+                "Скачивание".to_string()
+            } else {
+                task.stage.clone()
+            }
+        }
+        TaskStatus::Merging => "Склейка FFmpeg".to_string(),
+        TaskStatus::Done => "Готово".to_string(),
+        TaskStatus::Failed => "Ошибка".to_string(),
+        TaskStatus::Cancelled => "Отменено".to_string(),
+    }
+}
+
+fn is_valid_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return false;
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let after_scheme = trimmed.split("://").nth(1).unwrap_or("");
+    let host = after_scheme.split('/').next().unwrap_or("");
+    host.len() >= 4 && host.contains('.')
+}
+
+fn format_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn decode_thumbnail(bytes: &[u8], ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = img.thumbnail(336, 189);
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(format!("thumb-{url}"), image, egui::TextureOptions::default()))
+}
+
+fn edge_resize_at(viewport: Rect, pos: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
+    let edge = 6.0;
+    let left = pos.x - viewport.left() < edge;
+    let right = viewport.right() - pos.x < edge;
+    let top = pos.y - viewport.top() < edge;
+    let bottom = viewport.bottom() - pos.y < edge;
+    match (top, bottom, left, right) {
+        (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest)),
+        (true, _, _, true) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast)),
+        (_, true, true, _) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest)),
+        (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast)),
+        (true, _, _, _) => Some((ResizeDirection::North, CursorIcon::ResizeNorth)),
+        (_, true, _, _) => Some((ResizeDirection::South, CursorIcon::ResizeSouth)),
+        (_, _, true, _) => Some((ResizeDirection::West, CursorIcon::ResizeWest)),
+        (_, _, _, true) => Some((ResizeDirection::East, CursorIcon::ResizeEast)),
+        _ => None,
+    }
+}
+
+fn running_details(task: &DownloadTask) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !task.size_text.is_empty() {
+        parts.push(task.size_text.clone());
+    }
+    if !task.speed.is_empty() {
+        parts.push(task.speed.clone());
+    }
+    if !task.eta.is_empty() {
+        parts.push(format!("осталось {}", task.eta));
+    }
+    parts.join(" • ")
+}
+
+impl BydloApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("bydlo-worker")
+            .build()
+            .expect("Не удалось создать tokio runtime");
+        let (tx, rx) = channel(512);
+        let url = clipboard_url().unwrap_or_default();
+        let mut app = Self {
+            runtime,
+            tx: tx.clone(),
+            rx,
+            yt_version: "проверка…".to_string(),
+            ffmpeg_version: "ffmpeg проверка…".to_string(),
+            update_yt_busy: false,
+            update_ffmpeg_busy: false,
+            url,
+            preset: Preset::BestMp4,
+            proxy_enabled: false,
+            proxy: String::new(),
+            dest_dir: default_download_dir(),
+            tasks: Vec::new(),
+            handles: HashMap::new(),
+            next_id: 1,
+            logs: Vec::new(),
+            logs_open: false,
+            status_line: String::new(),
+            maximized: false,
+            last_bar_click: None,
+            yt_found: None,
+            ffmpeg_found: None,
+            cookies: CookiesSource::None,
+            content_width: 900.0,
+            media_url: String::new(),
+            media_info: None,
+            media_texture: None,
+            media_fetching: false,
+            media_handle: None,
+            url_seen: String::new(),
+            url_changed_at: Instant::now(),
+        };
+        if !app.url.is_empty() {
+            app.push_log("Ссылка из буфера обмена автоматически подставлена в поле URL.".to_string());
+        }
+        worker::spawn_version_checks(&app.runtime, tx, cc.egui_ctx.clone());
+        app
+    }
+
+    fn push_log(&mut self, line: String) {
+        if line.trim().is_empty() {
+            return;
+        }
+        self.logs.push(line);
+        if self.logs.len() > 900 {
+            self.logs.drain(0..300);
+        }
+    }
+
+    fn task_mut(&mut self, id: u64) -> Option<&mut DownloadTask> {
+        self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                WorkerEvent::YtVersion(version) => {
+                    self.yt_found = Some(version.is_some());
+                    self.yt_version = version.unwrap_or_else(|| "нет в PATH".to_string());
+                }
+                WorkerEvent::FfmpegVersion(version) => {
+                    self.ffmpeg_found = Some(version.is_some());
+                    self.ffmpeg_version = version.unwrap_or_else(|| "ffmpeg нет в PATH".to_string());
+                }
+                WorkerEvent::YtUpdating(busy) => {
+                    self.update_yt_busy = busy;
+                }
+                WorkerEvent::FfmpegUpdating(busy) => {
+                    self.update_ffmpeg_busy = busy;
+                }
+                WorkerEvent::Log(line) => {
+                    self.push_log(line);
+                }
+                WorkerEvent::TaskProgress {
+                    id,
+                    percent,
+                    speed,
+                    downloaded,
+                    total,
+                    eta,
+                } => {
+                    if let Some(task) = self.task_mut(id) {
+                        if !task.status.is_terminal() {
+                            task.percent = percent;
+                            task.speed = speed;
+                            task.eta = eta;
+                            task.size_text = if downloaded.is_empty() && total.is_empty() {
+                                String::new()
+                            } else if total.is_empty() {
+                                downloaded
+                            } else {
+                                format!("{downloaded} из {total}")
+                            };
+                            if task.status != TaskStatus::Merging {
+                                task.stage = "Скачивание".to_string();
+                                task.status = TaskStatus::Running;
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::TaskStage { id, stage } => {
+                    if let Some(task) = self.task_mut(id) {
+                        if !task.status.is_terminal() {
+                            let merging = stage.contains("FFmpeg");
+                            task.stage = stage;
+                            task.status = if merging { TaskStatus::Merging } else { TaskStatus::Running };
+                            if merging {
+                                task.speed.clear();
+                                task.eta.clear();
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::TaskDestination { id, path } => {
+                    if let Some(task) = self.task_mut(id) {
+                        task.title = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        task.output_path = Some(path);
+                    }
+                }
+                WorkerEvent::TaskFinished {
+                    id,
+                    success,
+                    message,
+                } => {
+                    self.handles.remove(&id);
+                    self.push_log(message.clone());
+                    if let Some(task) = self.task_mut(id) {
+                        if task.status != TaskStatus::Cancelled {
+                            if success {
+                                task.status = TaskStatus::Done;
+                                task.percent = 100.0;
+                                task.stage = "Завершено".to_string();
+                                task.speed.clear();
+                                task.eta.clear();
+                                task.error.clear();
+                                if task.output_path.is_none() {
+                                    task.output_path = Some(task.dest_dir.clone());
+                                }
+                            } else {
+                                task.status = TaskStatus::Failed;
+                                task.stage = "Ошибка".to_string();
+                                task.error = message;
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::MediaInfo { url, info } => {
+                    if url == self.media_url {
+                        self.media_fetching = false;
+                        if url == self.url.trim() {
+                            self.media_info = Some(info);
+                            self.media_texture = None;
+                        }
+                    }
+                }
+                WorkerEvent::ThumbnailBytes { url, bytes } => {
+                    if url == self.media_url {
+                        if let Some(texture) = decode_thumbnail(&bytes, ctx, &url) {
+                            self.media_texture = Some(texture.clone());
+                            for task in self.tasks.iter_mut() {
+                                if task.url == url {
+                                    task.texture = Some(texture.clone());
+                                    if let Some(info) = &self.media_info {
+                                        task.channel = info.channel.clone();
+                                        task.duration_secs = info.duration_secs;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::MediaInfoFailed { url, message } => {
+                    if url == self.media_url {
+                        self.media_fetching = false;
+                        self.media_info = None;
+                        self.media_texture = None;
+                        self.push_log(format!("Не удалось получить информацию о видео: {message}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match arboard::Clipboard::new() {
+            Ok(mut clipboard) => match clipboard.get_text() {
+                Ok(text) => {
+                    let trimmed = text.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.status_line = "Буфер обмена пустой.".to_string();
+                    } else {
+                        self.url = trimmed;
+                        self.status_line.clear();
+                        self.push_log("Ссылка вставлена из буфера обмена.".to_string());
+                    }
+                }
+                Err(e) => {
+                    self.status_line = format!("Не удалось прочитать буфер обмена: {e}");
+                }
+            },
+            Err(e) => {
+                self.status_line = format!("Буфер обмена недоступен: {e}");
+            }
+        }
+    }
+
+    fn choose_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Выбор папки сохранения")
+            .set_directory(self.dest_dir.clone())
+            .pick_folder()
+        {
+            self.dest_dir = path;
+        }
+    }
+
+    fn choose_cookies_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Файл cookies.txt")
+            .add_filter("cookies", &["txt"])
+            .pick_file()
+        {
+            self.push_log(format!("Выбран файл cookies: {}", path.display()));
+            self.cookies = CookiesSource::File(path);
+        }
+    }
+
+    fn check_url_for_preview(&mut self, ctx: &egui::Context) {
+        if self.url != self.url_seen {
+            self.url_seen = self.url.clone();
+            self.url_changed_at = Instant::now();
+        }
+        if !is_valid_url(&self.url) {
+            if !self.media_url.is_empty() || self.media_info.is_some() || self.media_fetching {
+                if let Some(handle) = self.media_handle.take() {
+                    handle.abort();
+                }
+                self.media_url.clear();
+                self.media_info = None;
+                self.media_texture = None;
+                self.media_fetching = false;
+            }
+            return;
+        }
+        if self.media_fetching || self.url.trim() == self.media_url {
+            return;
+        }
+        let elapsed = self.url_changed_at.elapsed();
+        if elapsed < Duration::from_millis(700) {
+            ctx.request_repaint_after(Duration::from_millis(700) - elapsed);
+            return;
+        }
+        if let Some(handle) = self.media_handle.take() {
+            handle.abort();
+        }
+        let url = self.url.trim().to_string();
+        self.media_url = url.clone();
+        self.media_info = None;
+        self.media_texture = None;
+        self.media_fetching = true;
+        let proxy = if self.proxy_enabled {
+            Some(self.proxy.trim().to_string())
+        } else {
+            None
+        };
+        let handle =
+            worker::spawn_metadata_fetch(&self.runtime, self.tx.clone(), ctx.clone(), url, proxy, self.cookies.clone());
+        self.media_handle = Some(handle);
+    }
+
+    fn handle_edge_resize(&self, ui: &Ui) {
+        let viewport = ui.ctx().input(|i| i.viewport_rect());
+        let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        if !viewport.contains(pos) {
+            return;
+        }
+        if let Some((direction, cursor)) = edge_resize_at(viewport, pos) {
+            ui.ctx().set_cursor_icon(cursor);
+            if ui.ctx().input(|i| i.pointer.button_pressed(PointerButton::Primary)) {
+                ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(direction));
+            }
+        }
+    }
+
+    fn start_download(&mut self, ctx: &egui::Context) {
+        let url = self.url.trim().to_string();
+        if url.is_empty() {
+            self.status_line = "Вставьте ссылку на медиа.".to_string();
+            return;
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.status_line = "Ссылка должна начинаться с http:// или https://.".to_string();
+            return;
+        }
+        if self.proxy_enabled && self.proxy.trim().is_empty() {
+            self.status_line = "Прокси включён, но адрес пуст.".to_string();
+            return;
+        }
+        if let Err(e) = std::fs::create_dir_all(&self.dest_dir) {
+            self.status_line = format!("Не удалось создать папку сохранения: {e}");
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let proxy = if self.proxy_enabled {
+            Some(self.proxy.trim().to_string())
+        } else {
+            None
+        };
+        let spec = DownloadSpec {
+            id,
+            url: url.clone(),
+            preset: self.preset,
+            proxy,
+            cookies: self.cookies.clone(),
+            dest_dir: self.dest_dir.clone(),
+        };
+        let mut task = DownloadTask::new(id, url.clone(), self.preset, self.dest_dir.clone());
+        if self.media_url == url {
+            if let Some(info) = &self.media_info {
+                task.channel = info.channel.clone();
+                task.duration_secs = info.duration_secs;
+            }
+            task.texture = self.media_texture.clone();
+        }
+        self.tasks.push(task);
+        let handle = worker::spawn_download(&self.runtime, self.tx.clone(), ctx.clone(), spec);
+        self.handles.insert(id, handle);
+        self.url.clear();
+        self.status_line.clear();
+        self.push_log(format!("Добавлено в очередь: {url}"));
+    }
+
+    fn cancel_task(&mut self, id: u64) {
+        if let Some(handle) = self.handles.remove(&id) {
+            handle.abort();
+        }
+        if let Some(task) = self.task_mut(id) {
+            task.status = TaskStatus::Cancelled;
+            task.stage = "Отменено".to_string();
+            task.speed.clear();
+            task.eta.clear();
+        }
+        self.push_log(format!("Загрузка #{id} отменена."));
+    }
+
+    fn remove_task(&mut self, id: u64) {
+        self.handles.remove(&id);
+        self.tasks.retain(|t| t.id != id);
+    }
+
+    fn window_button(ui: &mut Ui, kind: WindowKind) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(vec2(34.0, 30.0), Sense::click());
+        let painter = ui.painter();
+        let t = ui.ctx().animate_bool(response.id, response.hovered());
+        let bg = if kind == WindowKind::Close {
+            lerp_color(Color32::TRANSPARENT, DANGER, t)
+        } else {
+            lerp_color(Color32::TRANSPARENT, Color32::from_rgb(0x2E, 0x2E, 0x2E), t)
+        };
+        if t > 0.01 {
+            painter.rect_filled(rect, CornerRadius::same(6), bg);
+        }
+        let stroke = Stroke::new(1.2, Color32::WHITE);
+        let c = rect.center();
+        match kind {
+            WindowKind::Minimize => {
+                painter.line_segment([pos2(c.x - 5.0, c.y), pos2(c.x + 5.0, c.y)], stroke);
+            }
+            WindowKind::Maximize => {
+                painter.rect_stroke(
+                    Rect::from_center_size(c, vec2(11.0, 10.0)),
+                    CornerRadius::same(1),
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            }
+            WindowKind::Restore => {
+                painter.rect_stroke(
+                    Rect::from_center_size(pos2(c.x + 2.5, c.y - 2.5), vec2(10.0, 9.0)),
+                    CornerRadius::same(1),
+                    stroke,
+                    StrokeKind::Inside,
+                );
+                painter.rect_stroke(
+                    Rect::from_center_size(pos2(c.x - 2.5, c.y + 2.5), vec2(10.0, 9.0)),
+                    CornerRadius::same(1),
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            }
+            WindowKind::Close => {
+                painter.line_segment([pos2(c.x - 5.0, c.y - 5.0), pos2(c.x + 5.0, c.y + 5.0)], stroke);
+                painter.line_segment([pos2(c.x - 5.0, c.y + 5.0), pos2(c.x + 5.0, c.y - 5.0)], stroke);
+            }
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    fn handle_titlebar_drag(&mut self, ui: &Ui, bar_rect: Rect, buttons: &[Rect]) {
+        let (pos, pressed, time) = ui.ctx().input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.button_pressed(PointerButton::Primary),
+                i.time,
+            )
+        });
+        if !pressed {
+            return;
+        }
+        let Some(pos) = pos else {
+            return;
+        };
+        if !bar_rect.contains(pos) || buttons.iter().any(|r| r.contains(pos)) {
+            return;
+        }
+        if pos.y - bar_rect.top() < 6.0 || pos.x - bar_rect.left() < 6.0 || bar_rect.right() - pos.x < 6.0 {
+            return;
+        }
+        let double = match self.last_bar_click {
+            Some((last_time, last_pos)) => time - last_time < 0.35 && last_pos.distance(pos) < 10.0,
+            None => false,
+        };
+        if double {
+            self.maximized = !self.maximized;
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Maximized(self.maximized));
+            self.last_bar_click = None;
+        } else {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            self.last_bar_click = Some((time, pos));
+        }
+    }
+
+    fn ui_titlebar(&mut self, ui: &mut Ui) {
+        let yt_busy = self.update_yt_busy;
+        let ff_busy = self.update_ffmpeg_busy;
+        let yt_label = self.yt_version.clone();
+        let ff_label = self.ffmpeg_version.clone();
+        let mut button_rects: Vec<Rect> = Vec::new();
+        let mut want_yt_update = false;
+        let mut want_ffmpeg_update = false;
+        let mut want_minimize = false;
+        let mut want_maximize = false;
+        let mut want_close = false;
+        let maximized = self.maximized;
+        let panel_inner = Panel::top("titlebar")
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(Margin::symmetric(20, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(8), ACCENT_DARK);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "B",
+                        FontId::proportional(15.0),
+                        Color32::WHITE,
+                    );
+                    ui.label(RichText::new("Bydlo").strong().size(15.0));
+                    ui.label(RichText::new("менеджер загрузок").size(12.0).color(WEAK_TEXT));
+                    let buttons_w = 34.0 * 3.0 + 20.0;
+                    let viewport_w = ui.ctx().input(|i| i.viewport_rect()).width();
+                    let content_w = (viewport_w - 40.0).max(0.0);
+                    let used_w = ui.min_rect().width();
+                    let spacer = (content_w - used_w - buttons_w).max(0.0);
+                    ui.add_space(spacer);
+                    let minimize = Self::window_button(ui, WindowKind::Minimize);
+                    button_rects.push(minimize.rect);
+                    if minimize.clicked() {
+                        want_minimize = true;
+                    }
+                    let kind = if maximized {
+                        WindowKind::Restore
+                    } else {
+                        WindowKind::Maximize
+                    };
+                    let maximize = Self::window_button(ui, kind);
+                    button_rects.push(maximize.rect);
+                    if maximize.clicked() {
+                        want_maximize = true;
+                    }
+                    let close = Self::window_button(ui, WindowKind::Close);
+                    button_rects.push(close.rect);
+                    if close.clicked() {
+                        want_close = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let yt_dot = match self.yt_found {
+                        Some(true) => DOT_OK,
+                        Some(false) => DOT_BAD,
+                        None => WARNING,
+                    };
+                    let ff_dot = match self.ffmpeg_found {
+                        Some(true) => DOT_OK,
+                        Some(false) => DOT_BAD,
+                        None => WARNING,
+                    };
+                    pill(ui, &format!("yt-dlp {yt_label}"), Some(yt_dot));
+                    pill(ui, &ff_label, Some(ff_dot));
+                    let (clicked, rect) = animated_button_with_rect(
+                        ui,
+                        if yt_busy { "Обновление…" } else { "Обновить yt-dlp" },
+                        false,
+                        !yt_busy,
+                    );
+                    button_rects.push(rect);
+                    if clicked {
+                        want_yt_update = true;
+                    }
+                    let (clicked, rect) = animated_button_with_rect(
+                        ui,
+                        if ff_busy { "Обновление…" } else { "Обновить FFmpeg" },
+                        false,
+                        !ff_busy,
+                    );
+                    button_rects.push(rect);
+                    if clicked {
+                        want_ffmpeg_update = true;
+                    }
+                });
+            });
+        self.handle_titlebar_drag(ui, panel_inner.response.rect, &button_rects);
+        if want_yt_update {
+            worker::spawn_ytdlp_update(&self.runtime, self.tx.clone(), ui.ctx().clone());
+        }
+        if want_ffmpeg_update {
+            tools::spawn_ffmpeg_update(&self.runtime, self.tx.clone(), ui.ctx().clone());
+        }
+        if want_minimize {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        if want_maximize {
+            self.maximized = !self.maximized;
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Maximized(self.maximized));
+        }
+        if want_close {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn ui_new_download(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Новая загрузка").strong().size(15.0));
+                let status = self.status_line.clone();
+                if !status.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(status).size(12.0).color(DANGER));
+                }
+            });
+            ui.add_space(6.0);
+            let mut submit = false;
+            let mut want_cookies_file = false;
+            ui.horizontal(|ui| {
+                let paste_w = animated_button_width(ui, "Вставить из буфера");
+                let dl_w = animated_button_width(ui, "Скачать");
+                let field_w = (self.content_width - 32.0 - paste_w - dl_w - 20.0).max(160.0);
+                let edit = ui.add(
+                    TextEdit::singleline(&mut self.url)
+                        .hint_text("https://www.youtube.com/watch?v=...")
+                        .desired_width(field_w),
+                );
+                if edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+                if animated_button(ui, "Вставить из буфера", false, true) {
+                    self.paste_from_clipboard();
+                }
+                if animated_button(ui, "Скачать", true, true) {
+                    submit = true;
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label("Пресет:");
+                ComboBox::from_id_salt("preset")
+                    .selected_text(self.preset.label())
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for preset in Preset::all() {
+                            ui.selectable_value(&mut self.preset, preset, preset.label());
+                        }
+                    });
+                ui.label("Папка:");
+                ui.label(
+                    RichText::new(short_text(&self.dest_dir.display().to_string(), 44))
+                        .color(WEAK_TEXT),
+                );
+                if animated_button(ui, "Выбрать…", false, true) {
+                    self.choose_folder();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.proxy_enabled, "Прокси");
+                let edit = TextEdit::singleline(&mut self.proxy)
+                    .hint_text("socks5://127.0.0.1:2080")
+                    .desired_width(240.0);
+                ui.add_enabled(self.proxy_enabled, edit);
+                ui.label("Cookies:");
+                ComboBox::from_id_salt("cookies")
+                    .selected_text(self.cookies.label())
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for src in [CookiesSource::None, CookiesSource::Chrome, CookiesSource::Edge] {
+                            ui.selectable_value(&mut self.cookies, src.clone(), src.label());
+                        }
+                        let file_selected = matches!(self.cookies, CookiesSource::File(_));
+                        if ui.selectable_label(file_selected, "Файл cookies.txt").clicked() {
+                            want_cookies_file = true;
+                        }
+                    });
+            });
+            if want_cookies_file {
+                self.choose_cookies_file();
+            }
+            if submit {
+                self.start_download(&ctx);
+            }
+        });
+    }
+
+    fn ui_preview(&mut self, ui: &mut Ui) -> bool {
+        if self.media_fetching && self.media_info.is_none() {
+            if !is_valid_url(&self.url) {
+                return false;
+            }
+            ui.add_space(10.0);
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Загрузка информации о видео…").color(WEAK_TEXT));
+                });
+            });
+            return true;
+        }
+        let Some(info) = self.media_info.clone() else {
+            return false;
+        };
+        ui.add_space(10.0);
+        let texture = self.media_texture.clone();
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(tex) = &texture {
+                    ui.add(
+                        Image::from_texture(egui::load::SizedTexture::new(tex.id(), vec2(168.0, 94.5)))
+                            .corner_radius(CornerRadius::same(8)),
+                    );
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(info.title.clone()).strong().size(14.0));
+                    let mut meta: Vec<String> = Vec::new();
+                    if !info.channel.is_empty() {
+                        meta.push(info.channel.clone());
+                    }
+                    if let Some(secs) = info.duration_secs {
+                        meta.push(format_duration(secs));
+                    }
+                    if !meta.is_empty() {
+                        ui.label(RichText::new(meta.join(" • ")).size(12.0).color(WEAK_TEXT));
+                    }
+                });
+            });
+        });
+        true
+    }
+
+    fn ui_queue(&mut self, ui: &mut Ui) {
+        let active = self.tasks.iter().filter(|t| !t.status.is_terminal()).count();
+        let mut toggle_logs = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Очередь загрузок").strong().size(15.0));
+            ui.label(RichText::new(format!("активных: {active}")).size(12.0).color(WEAK_TEXT));
+            let label = if self.logs_open { "Скрыть логи" } else { "Логи" };
+            ui.add_space(12.0);
+            if animated_button(ui, label, false, true) {
+                toggle_logs = true;
+            }
+        });
+        if toggle_logs {
+            self.logs_open = !self.logs_open;
+        }
+        ui.add_space(8.0);
+        if self.tasks.is_empty() {
+            card_frame().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Пока пусто — вставьте ссылку выше и нажмите «Скачать».")
+                            .color(WEAK_TEXT),
+                    );
+                    ui.add_space(10.0);
+                });
+            });
+            return;
+        }
+        let mut actions: Vec<TaskAction> = Vec::new();
+        let ids: Vec<u64> = self.tasks.iter().map(|t| t.id).collect();
+        for id in ids {
+            let Some(task_ref) = self.tasks.iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let mut action: Option<TaskAction> = None;
+            card_frame().show(ui, |ui| {
+                let task = task_ref;
+                let color = status_color(task.status);
+                ui.horizontal(|ui| {
+                    status_dot(ui, color);
+                    ui.label(RichText::new(short_text(&task.title, 72)).strong().size(14.0));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(status_text(task)).size(12.0).color(color));
+                });
+                ui.label(
+                    RichText::new(short_text(&task.url, 96))
+                        .size(11.5)
+                        .color(WEAK_TEXT),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} • {}",
+                        task.preset_label,
+                        short_text(&task.dest_dir.display().to_string(), 52)
+                    ))
+                    .size(11.5)
+                    .color(WEAK_TEXT),
+                );
+                if let Some(tex) = &task.texture {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            Image::from_texture(egui::load::SizedTexture::new(tex.id(), vec2(112.0, 63.0)))
+                                .corner_radius(CornerRadius::same(8)),
+                        );
+                        ui.vertical(|ui| {
+                            if !task.channel.is_empty() {
+                                ui.label(
+                                    RichText::new(task.channel.clone())
+                                        .size(12.0)
+                                        .color(WEAK_TEXT),
+                                );
+                            }
+                            if let Some(secs) = task.duration_secs {
+                                ui.label(
+                                    RichText::new(format_duration(secs))
+                                        .size(12.0)
+                                        .color(WEAK_TEXT),
+                                );
+                            }
+                        });
+                    });
+                }
+                match task.status {
+                    TaskStatus::Running | TaskStatus::Merging => {
+                        ui.add_space(4.0);
+                        progress_bar(
+                            ui,
+                            ui.scope_id().with(("progress", task.id)),
+                            task.percent / 100.0,
+                            task.status == TaskStatus::Merging,
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{:.1}%", task.percent));
+                            let details = if task.status == TaskStatus::Merging {
+                                "Идёт склейка видео и аудио через FFmpeg…".to_string()
+                            } else {
+                                running_details(task)
+                            };
+                            if !details.is_empty() {
+                                ui.add_space(12.0);
+                                ui.label(RichText::new(details).size(12.0).color(WEAK_TEXT));
+                            }
+                        });
+                        if animated_button(ui, "Отменить", false, true) {
+                            action = Some(TaskAction::Cancel(task.id));
+                        }
+                    }
+                    TaskStatus::Done => {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            if animated_button(ui, "Открыть папку", false, true) {
+                                let target = task
+                                    .output_path
+                                    .clone()
+                                    .unwrap_or_else(|| task.dest_dir.clone());
+                                action = Some(TaskAction::OpenFolder(target));
+                            }
+                            if animated_button(ui, "Убрать", false, true) {
+                                action = Some(TaskAction::Remove(task.id));
+                            }
+                        });
+                        if let Some(path) = &task.output_path {
+                            ui.label(
+                                RichText::new(short_text(&path.display().to_string(), 96))
+                                    .size(11.5)
+                                    .color(WEAK_TEXT),
+                            );
+                        }
+                    }
+                    TaskStatus::Failed => {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(&task.error).size(12.5).color(DANGER));
+                        if animated_button(ui, "Убрать", false, true) {
+                            action = Some(TaskAction::Remove(task.id));
+                        }
+                    }
+                    TaskStatus::Cancelled => {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Загрузка отменена пользователем.")
+                                    .size(12.5)
+                                    .color(WEAK_TEXT),
+                            );
+                            if animated_button(ui, "Убрать", false, true) {
+                                action = Some(TaskAction::Remove(task.id));
+                            }
+                        });
+                    }
+                }
+            });
+            if let Some(found) = action {
+                actions.push(found);
+            }
+            ui.add_space(10.0);
+        }
+        for item in actions {
+            match item {
+                TaskAction::Cancel(id) => self.cancel_task(id),
+                TaskAction::Remove(id) => self.remove_task(id),
+                TaskAction::OpenFolder(path) => tools::open_folder(&path),
+            }
+        }
+    }
+
+    fn show_logs_panel(&mut self, ui: &mut Ui) {
+        let mut clear_logs = false;
+        let mut hide_logs = false;
+        Panel::bottom("logs_panel")
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(Margin::symmetric(20, 12)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Логи").strong().size(13.0));
+                    ui.label(
+                        RichText::new(format!("{} строк", self.logs.len()))
+                            .size(11.5)
+                            .color(WEAK_TEXT),
+                    );
+                    ui.add_space(12.0);
+                    if animated_button(ui, "Очистить", false, true) {
+                        clear_logs = true;
+                    }
+                    if animated_button(ui, "Скрыть", false, true) {
+                        hide_logs = true;
+                    }
+                });
+                if clear_logs {
+                    self.logs.clear();
+                }
+                if hide_logs {
+                    self.logs_open = false;
+                }
+                ScrollArea::vertical()
+                    .max_height(170.0)
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if self.logs.is_empty() {
+                            ui.label(RichText::new("Логов пока нет.").color(WEAK_TEXT));
+                        }
+                        for line in &self.logs {
+                            ui.label(
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(WEAK_TEXT),
+                            );
+                        }
+                    });
+            });
+    }
+}
+
+impl eframe::App for BydloApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if let Some(maximized) = ui.ctx().input(|i| i.viewport().maximized) {
+            self.maximized = maximized;
+        }
+        self.handle_edge_resize(ui);
+        self.check_url_for_preview(ui.ctx());
+        self.ui_titlebar(ui);
+        if self.logs_open {
+            self.show_logs_panel(ui);
+        }
+        let merging = self.tasks.iter().any(|t| t.status == TaskStatus::Merging);
+        let viewport_w = ui.ctx().input(|i| i.viewport_rect()).width();
+        let avail_w = (viewport_w - 40.0).max(0.0);
+        let content_w = avail_w.min(1100.0);
+        self.content_width = content_w;
+        let side = ((avail_w - content_w) / 2.0).max(0.0);
+        CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(Margin::same(20)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.ui_new_download(ui);
+                                self.ui_preview(ui);
+                                ui.add_space(14.0);
+                                self.ui_queue(ui);
+                            });
+                    });
+                });
+            });
+        if merging {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for (_id, handle) in self.handles.drain() {
+            handle.abort();
+        }
+        if let Some(handle) = self.media_handle.take() {
+            handle.abort();
+        }
+    }
+}
