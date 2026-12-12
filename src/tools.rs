@@ -386,62 +386,110 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
     use windows_sys::Win32::System::Ole::CF_HDROP;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
     if !path.is_file() {
-        return Err(format!("Файл отсутствует: {}", path.display()));
+        return Err(format!("Файл не найден на диске: {}", path.display()));
     }
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() >= 4 && wide[..4] == [92, 92, 63, 92] {
+        wide.drain(..4);
+    }
+    let header = DropFiles {
+        p_files: 20,
+        pt_x: 0,
+        pt_y: 0,
+        f_nc: 0,
+        f_wide: 1,
+    };
     let mut data: Vec<u8> = Vec::new();
-    data.extend_from_slice(&20u32.to_le_bytes());
-    data.extend_from_slice(&[0u8; 8]);
-    data.extend_from_slice(&0i32.to_le_bytes());
-    data.extend_from_slice(&1i32.to_le_bytes());
-    for unit in path.as_os_str().encode_wide() {
+    data.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!(header).cast::<u8>(),
+            std::mem::size_of::<DropFiles>(),
+        )
+    });
+    for unit in &wide {
         data.extend_from_slice(&unit.to_le_bytes());
     }
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     unsafe {
-        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len());
-        if hglobal.is_null() {
+        let class_name: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+        let window_name: Vec<u16> = vec![0];
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            window_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
             let code = GetLastError();
             return Err(format!(
-                "Не удалось выделить память для буфера обмена (ошибка {code})"
+                "Не удалось создать окно буфера обмена (ошибка {code})"
             ));
         }
-        let locked = GlobalLock(hglobal);
-        if locked.is_null() {
-            let code = GetLastError();
-            let _ = GlobalFree(hglobal);
-            return Err(format!(
-                "Не удалось заблокировать память для буфера обмена (ошибка {code})"
-            ));
-        }
-        std::ptr::copy_nonoverlapping(data.as_ptr(), locked as *mut u8, data.len());
-        let _ = GlobalUnlock(hglobal);
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            let code = GetLastError();
-            let _ = GlobalFree(hglobal);
-            return Err(format!(
-                "Не удалось открыть буфер обмена (ошибка {code})"
-            ));
-        }
-        if EmptyClipboard() == 0 {
-            let code = GetLastError();
-            let _ = GlobalFree(hglobal);
+        let result = (|| {
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len());
+            if hglobal.is_null() {
+                let code = GetLastError();
+                return Err(format!(
+                    "Не удалось выделить память для буфера обмена (ошибка {code})"
+                ));
+            }
+            let locked = GlobalLock(hglobal);
+            if locked.is_null() {
+                let code = GetLastError();
+                let _ = GlobalFree(hglobal);
+                return Err(format!(
+                    "Не удалось заблокировать память для буфера обмена (ошибка {code})"
+                ));
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), locked as *mut u8, data.len());
+            let _ = GlobalUnlock(hglobal);
+            if OpenClipboard(hwnd) == 0 {
+                let code = GetLastError();
+                let _ = GlobalFree(hglobal);
+                return Err(format!(
+                    "Не удалось открыть буфер обмена (ошибка {code})"
+                ));
+            }
+            if EmptyClipboard() == 0 {
+                let code = GetLastError();
+                let _ = GlobalFree(hglobal);
+                let _ = CloseClipboard();
+                return Err(format!(
+                    "Не удалось очистить буфер обмена (ошибка {code})"
+                ));
+            }
+            if SetClipboardData(CF_HDROP as u32, hglobal).is_null() {
+                let code = GetLastError();
+                let _ = GlobalFree(hglobal);
+                let _ = CloseClipboard();
+                return Err(format!(
+                    "Не удалось поместить файл в буфер обмена (ошибка {code})"
+                ));
+            }
             let _ = CloseClipboard();
-            return Err(format!(
-                "Не удалось очистить буфер обмена (ошибка {code})"
-            ));
-        }
-        if SetClipboardData(CF_HDROP as u32, hglobal).is_null() {
-            let code = GetLastError();
-            let _ = GlobalFree(hglobal);
-            let _ = CloseClipboard();
-            return Err(format!(
-                "Не удалось поместить файл в буфер обмена (ошибка {code})"
-            ));
-        }
-        let _ = CloseClipboard();
-        Ok(())
+            Ok(())
+        })();
+        let _ = DestroyWindow(hwnd);
+        result
     }
 }
 
@@ -457,9 +505,12 @@ pub fn recycle_file(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, SHFileOperationW, SHFILEOPSTRUCTW};
     if !path.is_file() {
-        return Err(format!("Файл отсутствует: {}", path.display()));
+        return Err(format!("Файл не найден на диске: {}", path.display()));
     }
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() >= 4 && wide[..4] == [92, 92, 63, 92] {
+        wide.drain(..4);
+    }
     wide.push(0);
     wide.push(0);
     unsafe {

@@ -27,6 +27,12 @@ fn base_command(program: &Path) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if program
+        .file_stem()
+        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("yt-dlp"))
+    {
+        cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    }
     no_window(&mut cmd);
     cmd
 }
@@ -342,6 +348,8 @@ async fn run_download(tx: Sender<WorkerEvent>, ctx: egui::Context, spec: Downloa
     let mut args: Vec<String> = vec![
         "--newline".to_string(),
         "--progress".to_string(),
+        "--encoding".to_string(),
+        "utf-8".to_string(),
         "--print".to_string(),
         "after_move:FINAL_PATH:%(filepath)s".to_string(),
         "--no-playlist".to_string(),
@@ -570,6 +578,8 @@ async fn run_metadata_fetch(
     let program = find_program("yt-dlp");
     let mut cmd = base_command(&program);
     cmd.arg("--dump-single-json")
+        .arg("--encoding")
+        .arg("utf-8")
         .arg("--no-playlist")
         .arg("--skip-download");
     cmd.args(cookies.args());
