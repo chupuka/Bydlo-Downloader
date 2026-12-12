@@ -13,13 +13,21 @@ fn main() -> eframe::Result {
             .with_title("Bydlo — менеджер загрузок")
             .with_decorations(false)
             .with_inner_size([980.0, 680.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_min_inner_size([760.0, 520.0])
+            .with_transparent(true),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     eframe::run_native(
         "Bydlo",
         options,
-        Box::new(|cc| Ok(Box::new(app::BydloApp::new(cc)))),
+        Box::new(|cc| {
+            #[cfg(windows)]
+            {
+                let _ = window_vibrancy::apply_mica(cc, Some(true))
+                    .or_else(|_| window_vibrancy::apply_acrylic(cc, None));
+            }
+            Ok(Box::new(app::BydloApp::new(cc)))
+        }),
     )
 }

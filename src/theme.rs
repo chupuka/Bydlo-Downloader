@@ -1,9 +1,9 @@
 use egui::style::WidgetVisuals;
 use egui::{Color32, Context, CornerRadius, Frame, Margin, Stroke, Theme, Visuals};
 
-pub const BG: Color32 = Color32::from_rgb(0x12, 0x12, 0x12);
-pub const PANEL: Color32 = Color32::from_rgb(0x17, 0x17, 0x17);
-pub const CARD: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
+pub const BG: Color32 = Color32::from_rgba_unmultiplied_const(16, 16, 20, 215);
+pub const PANEL: Color32 = Color32::from_rgba_unmultiplied_const(18, 18, 23, 205);
+pub const CARD: Color32 = Color32::from_rgba_unmultiplied_const(24, 24, 30, 185);
 pub const CARD_ALT: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
 pub const BORDER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
 pub const BORDER_STRONG: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 64);
@@ -364,6 +364,15 @@ pub fn apply(ctx: &Context) {
     ctx.style_mut_of(Theme::Dark, |style| {
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(14.0, 7.0);
+        style.spacing.scroll.bar_width = 4.0;
+        style.spacing.scroll.floating_width = 2.0;
+        style.spacing.scroll.floating_allocated_width = 4.0;
+        style.spacing.scroll.handle_min_length = 28.0;
+        style.spacing.scroll.dormant_handle_opacity = 0.0;
+        style.spacing.scroll.active_handle_opacity = 0.8;
+        style.spacing.scroll.interact_handle_opacity = 1.0;
+        style.spacing.scroll.dormant_background_opacity = 0.0;
+        style.spacing.scroll.active_background_opacity = 0.25;
         style.animation_time = 0.18;
     });
 }

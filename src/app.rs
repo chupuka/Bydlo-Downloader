@@ -17,9 +17,9 @@ use crate::theme::{
 };
 use crate::widgets::{
     animated_accent, animated_button, animated_button_width, animated_button_with_rect,
-    animated_color, card, card_with_status, cover_image, paint_window_glow, pill, placeholder_line,
-    progress_bar, proxy_checkbox, segmented_control, shimmer_placeholder, short_path, short_text,
-    static_placeholder, status_dot,
+    animated_color, card, card_with_status, cover_image, paint_cover_backdrop, paint_window_glow,
+    pill, placeholder_line, progress_bar, proxy_checkbox, segmented_control, shimmer_placeholder,
+    short_path, short_text, speed_wave, static_placeholder, status_dot,
 };
 use crate::{theme, tools, worker};
 
@@ -70,6 +70,7 @@ pub struct BydloApp {
     media_url: String,
     media_info: Option<MediaInfo>,
     media_texture: Option<TextureHandle>,
+    media_blur_texture: Option<TextureHandle>,
     media_fetching: bool,
     media_handle: Option<tokio::task::AbortHandle>,
     url_seen: String,
@@ -147,16 +148,65 @@ fn format_duration(secs: u64) -> String {
     }
 }
 
-fn decode_thumbnail(bytes: &[u8], ctx: &egui::Context, url: &str) -> Option<(TextureHandle, Color32)> {
+fn blurred_cover(img: &image::DynamicImage) -> egui::ColorImage {
+    let small = img
+        .resize_exact(48, 48, image::imageops::FilterType::Triangle)
+        .to_rgb8();
+    let n = 48usize;
+    let mut px: Vec<[f32; 3]> = small
+        .pixels()
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .collect();
+    for _ in 0..3 {
+        let mut horiz = vec![[0.0f32; 3]; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let mut acc = [0.0f32; 3];
+                for d in -2i32..=2 {
+                    let sx = (x as i32 + d).clamp(0, 47) as usize;
+                    let p = px[y * n + sx];
+                    acc[0] += p[0];
+                    acc[1] += p[1];
+                    acc[2] += p[2];
+                }
+                horiz[y * n + x] = [acc[0] / 5.0, acc[1] / 5.0, acc[2] / 5.0];
+            }
+        }
+        let mut out = vec![[0.0f32; 3]; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let mut acc = [0.0f32; 3];
+                for d in -2i32..=2 {
+                    let sy = (y as i32 + d).clamp(0, 47) as usize;
+                    let p = horiz[sy * n + x];
+                    acc[0] += p[0];
+                    acc[1] += p[1];
+                    acc[2] += p[2];
+                }
+                out[y * n + x] = [acc[0] / 5.0, acc[1] / 5.0, acc[2] / 5.0];
+            }
+        }
+        px = out;
+    }
+    let pixels = px
+        .iter()
+        .map(|p| Color32::from_rgb(p[0] as u8, p[1] as u8, p[2] as u8))
+        .collect();
+    egui::ColorImage::new([48, 48], pixels)
+}
+
+fn decode_thumbnail(bytes: &[u8], ctx: &egui::Context, url: &str) -> Option<(TextureHandle, Color32, TextureHandle)> {
     let img = image::load_from_memory(bytes).ok()?;
     let img = img.thumbnail(336, 189);
     let rgba = img.to_rgba8();
     let accent = theme::dominant_accent(rgba.as_raw());
     let size = [rgba.width() as usize, rgba.height() as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let blur_image = blurred_cover(&img);
     Some((
         ctx.load_texture(format!("thumb-{url}"), image, egui::TextureOptions::default()),
         accent,
+        ctx.load_texture(format!("thumb-blur-{url}"), blur_image, egui::TextureOptions::default()),
     ))
 }
 
@@ -233,6 +283,7 @@ impl BydloApp {
             media_url: String::new(),
             media_info: None,
             media_texture: None,
+            media_blur_texture: None,
             media_fetching: false,
             media_handle: None,
             url_seen: String::new(),
@@ -457,8 +508,9 @@ impl BydloApp {
                 WorkerEvent::ThumbnailBytes { url, bytes } => {
                     if url == self.media_url {
                         match decode_thumbnail(&bytes, ctx, &url) {
-                            Some((texture, accent)) => {
+                            Some((texture, accent, blur)) => {
                                 self.media_texture = Some(texture);
+                                self.media_blur_texture = Some(blur);
                                 self.media_accent = accent;
                                 self.target_accent = accent;
                                 self.media_thumbnail_pending = false;
@@ -491,7 +543,7 @@ impl BydloApp {
                         self.media_thumbnail_pending = false;
                         self.media_thumbnail_since = None;
                         self.media_info = None;
-                        self.media_texture = None;
+                        self.media_texture = None; self.media_blur_texture = None;
                         self.reset_media_accent();
                         self.push_log(format!("Не удалось получить информацию о видео: {message}"));
                     }
@@ -560,7 +612,7 @@ impl BydloApp {
                 }
                 self.media_url.clear();
                 self.media_info = None;
-                self.media_texture = None;
+                self.media_texture = None; self.media_blur_texture = None;
                 self.media_fetching = false;
                 self.media_thumbnail_pending = false;
                 self.media_thumbnail_since = None;
@@ -582,7 +634,7 @@ impl BydloApp {
         let url = self.url.trim().to_string();
         self.media_url = url.clone();
         self.media_info = None;
-        self.media_texture = None;
+        self.media_texture = None; self.media_blur_texture = None;
         self.media_fetching = true;
         self.media_thumbnail_pending = true;
         self.media_thumbnail_since = Some(Instant::now());
@@ -1286,6 +1338,8 @@ impl BydloApp {
                                 ui.label(RichText::new(details).size(12.0).color(WEAK_TEXT));
                             }
                         });
+                        ui.add_space(2.0);
+                        speed_wave(ui, &task.speed, color, effects_enabled);
                         if animated_button(ui, "Отменить", false, true) {
                             action = Some(TaskAction::Cancel(task.id));
                         }
@@ -1532,6 +1586,9 @@ impl eframe::App for BydloApp {
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
                 paint_window_glow(ui, ui.max_rect(), theme::current_accent(ui.ctx()), self.effects_enabled);
+                if let Some(blur) = &self.media_blur_texture {
+                    paint_cover_backdrop(ui, ui.max_rect(), blur, self.effects_enabled);
+                }
                 ui.horizontal_top(|ui| {
                     ui.add_space(side);
                     ui.vertical(|ui| {

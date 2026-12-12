@@ -195,7 +195,7 @@ fn top_edge_mesh(rect: Rect, radius: f32, source: Color32) -> Mesh {
         };
         let vertical = (pos.y - strip.top()).clamp(0.0, 1.0);
         let envelope = smooth01(horizontal / 0.2).min(smooth01((1.0 - horizontal) / 0.2));
-        with_alpha(light, 84.0 * envelope * (1.0 - vertical))
+        with_alpha(light, 18.0 * envelope * (1.0 - vertical))
     })
 }
 
@@ -514,6 +514,83 @@ pub fn paint_window_glow(ui: &Ui, rect: Rect, accent: Color32, effects: bool) {
         with_alpha(Color32::WHITE, 9.0 * falloff)
     });
     painter.add(egui::Shape::Mesh(std::sync::Arc::new(pattern)));
+}
+
+pub fn paint_cover_backdrop(ui: &Ui, rect: Rect, texture: &TextureHandle, effects: bool) {
+    if !effects || rect.width() < 48.0 || rect.height() < 48.0 {
+        return;
+    }
+    let time = ui.ctx().input(|i| i.time as f32);
+    let scale = 1.20 + 0.05 * (time * 0.11).sin();
+    let drift = vec2(
+        (time * 0.07).sin() * rect.width() * 0.03,
+        (time * 0.09 + 1.3).cos() * rect.height() * 0.03,
+    );
+    let scaled_size = vec2(rect.width() * scale, rect.height() * scale);
+    let img_rect = Rect::from_center_size(rect.center() + drift, scaled_size);
+    ui.painter().image(
+        texture.id(),
+        img_rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::from_white_alpha(38),
+    );
+    let vignette = grid_mesh(rect, 24, 16, |pos| {
+        let dx = (pos.x - rect.center().x) / rect.width().max(1.0);
+        let dy = (pos.y - rect.center().y) / rect.height().max(1.0);
+        let distance = (dx * dx + dy * dy).sqrt() * 2.0;
+        let bottom = (pos.y - rect.top()) / rect.height().max(1.0);
+        let alpha = 165.0 * smooth01((distance - 0.45) / 0.75) + 60.0 * bottom * bottom;
+        with_alpha(Color32::BLACK, alpha.min(200.0))
+    });
+    ui.painter()
+        .add(egui::Shape::Mesh(std::sync::Arc::new(vignette)));
+}
+
+fn parse_speed_value(text: &str) -> f32 {
+    let token = text.split_whitespace().next().unwrap_or("");
+    let num_end = token
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(token.len());
+    let value: f32 = token[..num_end].parse().unwrap_or(0.0);
+    let unit = &token[num_end..];
+    let factor = if unit.starts_with("GiB") || unit.starts_with('\u{0413}') {
+        1024.0
+    } else if unit.starts_with("KiB") {
+        1.0 / 1024.0
+    } else if unit.starts_with('B') {
+        1.0 / 1048576.0
+    } else {
+        1.0
+    };
+    value * factor
+}
+
+pub fn speed_wave(ui: &mut Ui, speed_text: &str, color: Color32, effects: bool) {
+    let width = ui.available_width().max(10.0);
+    let (rect, _response) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+    let mibps = parse_speed_value(speed_text);
+    let level = if mibps > 0.0 {
+        (mibps / 12.0).clamp(0.08, 1.0)
+    } else {
+        0.12
+    };
+    let time = if effects {
+        ui.ctx().input(|i| i.time as f32)
+    } else {
+        0.0
+    };
+    let speed = 1.5 + level * 7.0;
+    let peak = 60.0 + 110.0 * level;
+    let mesh = grid_mesh(rect, 72, 6, |pos| {
+        let fx = (pos.x - rect.left()) / rect.width().max(1.0);
+        let fy = (pos.y - rect.top()) / rect.height().max(1.0);
+        let edge = smooth01(fx / 0.10).min(smooth01((1.0 - fx) / 0.10));
+        let wave = ((fx * 22.0 - time * speed).sin() * 0.5 + 0.5).powi(2);
+        let vertical = 0.25 + 0.75 * fy;
+        with_alpha(color, peak * wave * edge * vertical)
+    });
+    ui.painter()
+        .add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
 }
 
 fn diagonal_glint_mesh(
