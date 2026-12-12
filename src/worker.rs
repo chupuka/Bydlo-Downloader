@@ -250,6 +250,16 @@ fn destination_path(line: &str) -> Option<PathBuf> {
     }
 }
 
+fn final_path(line: &str) -> Option<PathBuf> {
+    let rest = line.strip_prefix("FINAL_PATH:")?;
+    let path = rest.trim().trim_matches('"').trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
+}
+
 fn quoted_path(line: &str) -> Option<PathBuf> {
     let mut parts = line.split('"');
     let _first = parts.next()?;
@@ -331,6 +341,9 @@ fn assign_to_kill_on_close_job(_child: &tokio::process::Child) -> Option<Process
 async fn run_download(tx: Sender<WorkerEvent>, ctx: egui::Context, spec: DownloadSpec) {
     let mut args: Vec<String> = vec![
         "--newline".to_string(),
+        "--progress".to_string(),
+        "--print".to_string(),
+        "after_move:FINAL_PATH:%(filepath)s".to_string(),
         "--no-playlist".to_string(),
         "--windows-filenames".to_string(),
         "-P".to_string(),
@@ -383,6 +396,19 @@ async fn run_download(tx: Sender<WorkerEvent>, ctx: egui::Context, spec: Downloa
     });
     let mut last_destination: Option<PathBuf> = None;
     while let Ok(Some(line)) = stdout.next_line().await {
+        if let Some(path) = final_path(&line) {
+            last_destination = Some(path.clone());
+            send_event(
+                &tx,
+                &ctx,
+                WorkerEvent::TaskDestination {
+                    id: spec.id,
+                    path,
+                },
+            )
+            .await;
+            continue;
+        }
         if let Some(info) = parse_progress(&line) {
             send_event(
                 &tx,
@@ -690,6 +716,19 @@ mod tests {
             short_ffmpeg_version("ffmpeg version N-9.1-34-g0cad0744d7-20261211 Copyright (c) 2000-2026 the FFmpeg developers"),
             Some("ffmpeg n9.1".to_string())
         );
+    }
+
+    #[test]
+    fn parses_final_path() {
+        assert_eq!(
+            final_path(r"FINAL_PATH:C:\Users\borto\Downloads\video.mp4"),
+            Some(PathBuf::from(r"C:\Users\borto\Downloads\video.mp4"))
+        );
+        assert_eq!(
+            final_path(r#"FINAL_PATH: "C:\Users\borto\Downloads\video.mp4" "#),
+            Some(PathBuf::from(r"C:\Users\borto\Downloads\video.mp4"))
+        );
+        assert_eq!(final_path("plain text"), None);
     }
 
     #[test]

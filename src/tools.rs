@@ -368,22 +368,26 @@ pub fn open_folder(path: &Path) {
 }
 
 #[allow(dead_code)]
-pub fn open_file_in_explorer(path: &std::path::Path) {
-    let mut cmd = std::process::Command::new("explorer");
-    no_window_std(&mut cmd);
-    let _ = cmd.arg(format!("/select,{}", path.display())).spawn();
+pub fn open_file_in_explorer(path: &Path) {
+    if path.is_file() {
+        let mut cmd = std::process::Command::new("explorer");
+        no_window_std(&mut cmd);
+        let _ = cmd.arg(format!("/select,\"{}\"", path.display())).spawn();
+    } else if let Some(parent) = path.parent() {
+        open_folder(parent);
+    }
 }
 
 #[cfg(windows)]
 #[allow(dead_code)]
-pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
+pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree};
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
     use windows_sys::Win32::System::Ole::CF_HDROP;
-    if !path.exists() {
-        return false;
+    if !path.is_file() {
+        return Err(format!("Файл отсутствует: {}", path.display()));
     }
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(&20u32.to_le_bytes());
@@ -396,47 +400,65 @@ pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     unsafe {
-        let hglobal = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len());
         if hglobal.is_null() {
-            return false;
+            let code = GetLastError();
+            return Err(format!(
+                "Не удалось выделить память для буфера обмена (ошибка {code})"
+            ));
         }
         let locked = GlobalLock(hglobal);
         if locked.is_null() {
+            let code = GetLastError();
             let _ = GlobalFree(hglobal);
-            return false;
+            return Err(format!(
+                "Не удалось заблокировать память для буфера обмена (ошибка {code})"
+            ));
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), locked as *mut u8, data.len());
         let _ = GlobalUnlock(hglobal);
         if OpenClipboard(std::ptr::null_mut()) == 0 {
+            let code = GetLastError();
             let _ = GlobalFree(hglobal);
-            return false;
+            return Err(format!(
+                "Не удалось открыть буфер обмена (ошибка {code})"
+            ));
         }
-        let mut success = false;
-        if EmptyClipboard() != 0 {
-            if SetClipboardData(CF_HDROP as u32, hglobal).is_null() {
-                let _ = GlobalFree(hglobal);
-            } else {
-                success = true;
-            }
-        } else {
+        if EmptyClipboard() == 0 {
+            let code = GetLastError();
             let _ = GlobalFree(hglobal);
+            let _ = CloseClipboard();
+            return Err(format!(
+                "Не удалось очистить буфер обмена (ошибка {code})"
+            ));
+        }
+        if SetClipboardData(CF_HDROP as u32, hglobal).is_null() {
+            let code = GetLastError();
+            let _ = GlobalFree(hglobal);
+            let _ = CloseClipboard();
+            return Err(format!(
+                "Не удалось поместить файл в буфер обмена (ошибка {code})"
+            ));
         }
         let _ = CloseClipboard();
-        success
+        Ok(())
     }
 }
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
-pub fn copy_file_to_clipboard(_path: &std::path::Path) -> bool {
-    false
+pub fn copy_file_to_clipboard(_path: &Path) -> Result<(), String> {
+    Err("Копирование файла в буфер обмена не поддерживается на этой платформе.".to_string())
 }
 
 #[cfg(windows)]
 #[allow(dead_code)]
-pub fn recycle_file(path: &std::path::Path) -> bool {
+pub fn recycle_file(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, SHFileOperationW, SHFILEOPSTRUCTW};
+    if !path.is_file() {
+        return Err(format!("Файл отсутствует: {}", path.display()));
+    }
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
     wide.push(0);
@@ -445,14 +467,21 @@ pub fn recycle_file(path: &std::path::Path) -> bool {
         op.wFunc = FO_DELETE;
         op.pFrom = wide.as_ptr();
         op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) as u16;
-        SHFileOperationW(&mut op) == 0
+        let res = SHFileOperationW(&mut op);
+        if res == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Не удалось переместить файл в корзину (код {res})"
+            ))
+        }
     }
 }
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
-pub fn recycle_file(_path: &std::path::Path) -> bool {
-    false
+pub fn recycle_file(_path: &Path) -> Result<(), String> {
+    Err("Перемещение файла в корзину не поддерживается на этой платформе.".to_string())
 }
 
 #[cfg(test)]

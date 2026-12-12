@@ -277,6 +277,9 @@ impl BydloApp {
                 continue;
             }
             if let Some(info) = &info {
+                if !info.title.is_empty() {
+                    task.title = info.title.clone();
+                }
                 if !info.channel.is_empty() {
                     task.channel = info.channel.clone();
                 }
@@ -394,7 +397,7 @@ impl BydloApp {
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
-                        task.output_path = Some(path);
+                        task.output_file = Some(path);
                     }
                 }
                 WorkerEvent::TaskFinished {
@@ -413,8 +416,8 @@ impl BydloApp {
                                 task.speed.clear();
                                 task.eta.clear();
                                 task.error.clear();
-                                if task.output_path.is_none() {
-                                    task.output_path = Some(task.dest_dir.clone());
+                                if task.output_file.is_none() {
+                                    task.output_file = Some(task.dest_dir.clone());
                                 }
                             } else {
                                 task.status = TaskStatus::Failed;
@@ -646,6 +649,9 @@ impl BydloApp {
         task.cookies = self.cookies.clone();
         if self.media_url == url {
             if let Some(info) = &self.media_info {
+                if !info.title.is_empty() {
+                    task.title = info.title.clone();
+                }
                 task.channel = info.channel.clone();
                 task.duration_secs = info.duration_secs;
             }
@@ -1274,7 +1280,7 @@ impl BydloApp {
                         if task.deleted_to_trash {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Удалено в корзину")
+                                    RichText::new("Файл в корзине")
                                         .size(12.5)
                                         .color(color),
                                 );
@@ -1282,7 +1288,7 @@ impl BydloApp {
                                     action = Some(TaskAction::Remove(task.id));
                                 }
                             });
-                        } else if let Some(path) = &task.output_path {
+                        } else if let Some(path) = &task.output_file {
                             let copy_label = match task.copied_at {
                                 Some(copied_at)
                                     if copied_at.elapsed() < Duration::from_millis(1500) =>
@@ -1380,13 +1386,22 @@ impl BydloApp {
                         .tasks
                         .iter()
                         .find(|t| t.id == id)
-                        .and_then(|t| t.output_path.clone());
+                        .and_then(|t| t.output_file.clone());
                     if let Some(path) = path {
-                        if tools::copy_file_to_clipboard(&path) {
-                            if let Some(task) = self.task_mut(id) {
-                                task.copied_at = Some(Instant::now());
+                        match tools::copy_file_to_clipboard(&path) {
+                            Ok(()) => {
+                                if let Some(task) = self.task_mut(id) {
+                                    task.copied_at = Some(Instant::now());
+                                }
+                                ctx.request_repaint_after(Duration::from_millis(1500));
                             }
-                            ctx.request_repaint_after(Duration::from_millis(1500));
+                            Err(e) => {
+                                self.push_log(format!(
+                                    "Не удалось скопировать файл в буфер обмена: {e}"
+                                ));
+                                self.status_line =
+                                    "Не удалось скопировать файл в буфер обмена.".to_string();
+                            }
                         }
                     }
                 }
@@ -1395,13 +1410,22 @@ impl BydloApp {
                         .tasks
                         .iter()
                         .find(|t| t.id == id)
-                        .and_then(|t| t.output_path.clone());
+                        .and_then(|t| t.output_file.clone());
                     if let Some(path) = path {
-                        if tools::recycle_file(&path) {
-                            if let Some(task) = self.task_mut(id) {
-                                task.deleted_to_trash = true;
-                                task.stage = "Удалено в корзину".to_string();
-                                task.copied_at = None;
+                        match tools::recycle_file(&path) {
+                            Ok(()) => {
+                                if let Some(task) = self.task_mut(id) {
+                                    task.deleted_to_trash = true;
+                                    task.stage = "Файл в корзине".to_string();
+                                    task.copied_at = None;
+                                }
+                            }
+                            Err(e) => {
+                                self.push_log(format!(
+                                    "Не удалось переместить файл в корзину: {e}"
+                                ));
+                                self.status_line =
+                                    "Не удалось переместить файл в корзину.".to_string();
                             }
                         }
                     }
