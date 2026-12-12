@@ -5,20 +5,20 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::Sender;
 
 use crate::models::WorkerEvent;
-use crate::worker::{ffmpeg_version, format_bytes, send_event};
+use crate::worker::{ffmpeg_version, format_bytes, no_window, send_event};
 
 const FFMPEG_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 
-#[cfg(windows)]
-fn no_window(cmd: &mut tokio::process::Command) {
-    cmd.creation_flags(0x08000000);
-}
-
-#[cfg(not(windows))]
-fn no_window(_cmd: &mut tokio::process::Command) {}
-
 #[cfg(not(windows))]
 fn no_window_std(_cmd: &mut std::process::Command) {}
+
+pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder().user_agent("bydlo").build()
+}
+
+async fn log_line(tx: &Sender<WorkerEvent>, ctx: &egui::Context, message: String) {
+    send_event(tx, ctx, WorkerEvent::Log(message)).await;
+}
 
 pub fn find_in_path(file_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -113,36 +113,11 @@ async fn update_ffmpeg(tx: &Sender<WorkerEvent>, ctx: &egui::Context) -> Result<
         .await
         .map_err(|e| format!("не создать папку {}: {e}", target_dir.display()))?;
     match find_in_path("ffmpeg.exe").or_else(|| local_bin_program("ffmpeg")) {
-        Some(current) => {
-            send_event(
-                tx,
-                ctx,
-                WorkerEvent::Log(format!("Текущий FFmpeg: {}", current.display())),
-            )
-            .await;
-        }
-        None => {
-            send_event(
-                tx,
-                ctx,
-                WorkerEvent::Log(format!(
-                    "FFmpeg не найден, обновление будет установлено в {}",
-                    target_dir.display()
-                )),
-            )
-            .await;
-        }
+        Some(current) => log_line(tx, ctx, format!("Текущий FFmpeg: {}", current.display())).await,
+        None => log_line(tx, ctx, format!("FFmpeg не найден, обновление будет установлено в {}", target_dir.display())).await,
     }
-    send_event(
-        tx,
-        ctx,
-        WorkerEvent::Log("Скачивание ffmpeg-master-latest-win64-gpl.zip с GitHub (BtbN/FFmpeg-Builds)…".to_string()),
-    )
-    .await;
-    let client = reqwest::Client::builder()
-        .user_agent("bydlo")
-        .build()
-        .map_err(|e| format!("не создать HTTP-клиент: {e}"))?;
+    log_line(tx, ctx, "Скачивание ffmpeg-master-latest-win64-gpl.zip с GitHub (BtbN/FFmpeg-Builds)…".to_string()).await;
+    let client = http_client().map_err(|e| format!("не создать HTTP-клиент: {e}"))?;
     let response = client
         .get(FFMPEG_URL)
         .send()
@@ -168,17 +143,7 @@ async fn update_ffmpeg(tx: &Sender<WorkerEvent>, ctx: &egui::Context) -> Result<
             let percent = (downloaded as i64 * 100) / total as i64;
             if (percent >= last_percent + 5 || percent >= 100) && percent != last_percent {
                 last_percent = percent;
-                send_event(
-                    tx,
-                    ctx,
-                    WorkerEvent::Log(format!(
-                        "Скачивание FFmpeg: {} из {} ({}%)",
-                        format_bytes(downloaded as f64),
-                        format_bytes(total as f64),
-                        percent
-                    )),
-                )
-                .await;
+                log_line(tx, ctx, format!("Скачивание FFmpeg: {} из {} ({}%)", format_bytes(downloaded as f64), format_bytes(total as f64), percent)).await;
             }
         }
     }
@@ -186,12 +151,7 @@ async fn update_ffmpeg(tx: &Sender<WorkerEvent>, ctx: &egui::Context) -> Result<
         .await
         .map_err(|e| format!("ошибка записи архива: {e}"))?;
     drop(file);
-    send_event(
-        tx,
-        ctx,
-        WorkerEvent::Log("Распаковка ffmpeg.exe, ffprobe.exe, ffplay.exe…".to_string()),
-    )
-    .await;
+    log_line(tx, ctx, "Распаковка ffmpeg.exe, ffprobe.exe, ffplay.exe…".to_string()).await;
     let dir_for_extract = target_dir.clone();
     let zip_for_extract = zip_path.clone();
     let extracted =
@@ -200,12 +160,7 @@ async fn update_ffmpeg(tx: &Sender<WorkerEvent>, ctx: &egui::Context) -> Result<
             .map_err(|e| format!("фоновая распаковка прервана: {e}"))??;
     let _ = tokio::fs::remove_file(&zip_path).await;
     for name in &extracted {
-        send_event(
-            tx,
-            ctx,
-            WorkerEvent::Log(format!("Обновлён {}", target_dir.join(name).display())),
-        )
-        .await;
+        log_line(tx, ctx, format!("Обновлён {}", target_dir.join(name).display())).await;
     }
     Ok(target_dir)
 }
@@ -215,23 +170,11 @@ pub fn spawn_ffmpeg_update(rt: &tokio::runtime::Runtime, tx: Sender<WorkerEvent>
         send_event(&tx, &ctx, WorkerEvent::FfmpegUpdating(true)).await;
         match update_ffmpeg(&tx, &ctx).await {
             Ok(dir) => {
-                send_event(
-                    &tx,
-                    &ctx,
-                    WorkerEvent::Log(format!("FFmpeg обновлён в {}", dir.display())),
-                )
-                .await;
+                log_line(&tx, &ctx, format!("FFmpeg обновлён в {}", dir.display())).await;
                 let version = ffmpeg_version().await;
                 send_event(&tx, &ctx, WorkerEvent::FfmpegVersion(version)).await;
             }
-            Err(e) => {
-                send_event(
-                    &tx,
-                    &ctx,
-                    WorkerEvent::Log(format!("Ошибка обновления FFmpeg: {e}")),
-                )
-                .await;
-            }
+            Err(e) => log_line(&tx, &ctx, format!("Ошибка обновления FFmpeg: {e}")).await,
         }
         send_event(&tx, &ctx, WorkerEvent::FfmpegUpdating(false)).await;
     });
@@ -264,17 +207,21 @@ fn ffmpeg_date_from_url(url: &str) -> Option<String> {
     }
 }
 
-async fn check_yt_update_available() -> Option<bool> {
-    let program = find_program("yt-dlp");
+async fn program_first_line(name: &str, arg: &str) -> Option<String> {
+    let program = find_program(name);
     let mut cmd = tokio::process::Command::new(&program);
     no_window(&mut cmd);
-    let output = cmd.arg("--version").output().await.ok()?;
+    let output = cmd.arg(arg).output().await.ok()?;
     if !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let installed = stdout.lines().next()?.split_whitespace().next()?.to_string();
-    let client = reqwest::Client::builder().user_agent("bydlo").build().ok()?;
+    String::from_utf8_lossy(&output.stdout).lines().next().map(str::to_string)
+}
+
+async fn check_yt_update_available() -> Option<bool> {
+    let first = program_first_line("yt-dlp", "--version").await?;
+    let installed = first.split_whitespace().next()?.to_string();
+    let client = http_client().ok()?;
     let response = client
         .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
         .send()
@@ -297,16 +244,9 @@ async fn check_yt_update_available() -> Option<bool> {
 }
 
 async fn check_ffmpeg_update_available() -> Option<bool> {
-    let program = find_program("ffmpeg");
-    let mut cmd = tokio::process::Command::new(&program);
-    no_window(&mut cmd);
-    let output = cmd.arg("-version").output().await.ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let installed_date = ffmpeg_build_date(stdout.lines().next()?)?;
-    let client = reqwest::Client::builder().user_agent("bydlo").build().ok()?;
+    let first = program_first_line("ffmpeg", "-version").await?;
+    let installed_date = ffmpeg_build_date(&first)?;
+    let client = http_client().ok()?;
     let response = client
         .head(FFMPEG_URL)
         .send()
@@ -337,12 +277,18 @@ pub fn spawn_latest_version_checks(
 }
 
 #[cfg(windows)]
-fn wide_path_nul(path: &Path) -> Vec<u16> {
+fn wide_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.len() >= 4 && wide[..4] == [92, 92, 63, 92] {
         wide.drain(..4);
     }
+    wide
+}
+
+#[cfg(windows)]
+fn wide_path_nul(path: &Path) -> Vec<u16> {
+    let mut wide = wide_path(path);
     wide.push(0);
     wide
 }
@@ -409,7 +355,6 @@ pub fn open_folder(path: &Path) {
     }
 }
 
-#[allow(dead_code)]
 pub fn open_file_in_explorer(path: &Path) {
     #[cfg(windows)]
     {
@@ -433,9 +378,7 @@ pub fn open_file_in_explorer(path: &Path) {
 }
 
 #[cfg(windows)]
-#[allow(dead_code)]
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GetLastError, GlobalFree};
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
@@ -452,10 +395,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
         f_nc: i32,
         f_wide: i32,
     }
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.len() >= 4 && wide[..4] == [92, 92, 63, 92] {
-        wide.drain(..4);
-    }
+    let wide = wide_path(path);
     let header = DropFiles {
         p_files: 20,
         pt_x: 0,
@@ -548,23 +488,17 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-#[allow(dead_code)]
 pub fn copy_file_to_clipboard(_path: &Path) -> Result<(), String> {
     Err("Копирование файла в буфер обмена не поддерживается на этой платформе.".to_string())
 }
 
 #[cfg(windows)]
-#[allow(dead_code)]
 pub fn recycle_file(path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, SHFileOperationW, SHFILEOPSTRUCTW};
     if !path.is_file() {
         return Err(format!("Файл не найден на диске: {}", path.display()));
     }
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.len() >= 4 && wide[..4] == [92, 92, 63, 92] {
-        wide.drain(..4);
-    }
+    let mut wide = wide_path(path);
     wide.push(0);
     wide.push(0);
     unsafe {
@@ -584,7 +518,6 @@ pub fn recycle_file(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-#[allow(dead_code)]
 pub fn recycle_file(_path: &Path) -> Result<(), String> {
     Err("Перемещение файла в корзину не поддерживается на этой платформе.".to_string())
 }

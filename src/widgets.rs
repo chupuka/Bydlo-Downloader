@@ -626,17 +626,17 @@ fn diagonal_glint_mesh(
     })
 }
 
-pub fn shimmer_placeholder(ui: &mut Ui, size: Vec2, accent: Color32, time: f32) -> Rect {
+fn placeholder_base(ui: &mut Ui, size: Vec2, top: Color32, bottom: Color32) -> Rect {
     let (rect, _response) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
+    ui.painter().add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(rect, 10.0, top, bottom))));
+    rect
+}
+
+pub fn shimmer_placeholder(ui: &mut Ui, size: Vec2, accent: Color32, time: f32) -> Rect {
     let base_top = lerp_color(Color32::from_rgb(0x29, 0x29, 0x29), accent, 0.16);
     let base_bottom = lerp_color(Color32::from_rgb(0x21, 0x21, 0x21), accent, 0.10);
-    painter.add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(
-        rect,
-        10.0,
-        base_top,
-        base_bottom,
-    ))));
+    let rect = placeholder_base(ui, size, base_top, base_bottom);
+    let painter = ui.painter();
     let light = lerp_color(accent, Color32::WHITE, 0.5);
     let glare = Color32::from_rgba_unmultiplied(light.r(), light.g(), light.b(), 58);
     let glint = diagonal_glint_mesh(rect, 10.0, time, glare, 0.55, 0.45);
@@ -651,16 +651,10 @@ pub fn shimmer_placeholder(ui: &mut Ui, size: Vec2, accent: Color32, time: f32) 
 }
 
 pub fn static_placeholder(ui: &mut Ui, size: Vec2, accent: Color32) -> Rect {
-    let (rect, _response) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
     let base_top = lerp_color(CARD_ALT, accent, 0.14);
     let base_bottom = lerp_color(Color32::from_rgb(0x20, 0x20, 0x20), accent, 0.08);
-    painter.add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(
-        rect,
-        10.0,
-        base_top,
-        base_bottom,
-    ))));
+    let rect = placeholder_base(ui, size, base_top, base_bottom);
+    let painter = ui.painter();
     painter.add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(
         rect.shrink(14.0),
         8.0,
@@ -722,7 +716,6 @@ pub fn placeholder_line(ui: &mut Ui, width: f32) {
         .rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(0x2C, 0x2C, 0x2C));
 }
 
-#[allow(dead_code)]
 pub fn proxy_checkbox(ui: &mut Ui, checked: &mut bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
     if response.clicked() {
@@ -864,17 +857,25 @@ pub fn segmented_control(ui: &mut Ui, id: Id, labels: &[&str], selected: usize) 
     clicked
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn progress_bar(
-    ui: &mut Ui,
-    id: Id,
-    fraction: f32,
-    indeterminate: bool,
-    fill: Color32,
-    glow: Color32,
-    running: bool,
-    effects: bool,
-) {
+pub struct ProgressBar {
+    pub id: Id,
+    pub fraction: f32,
+    pub indeterminate: bool,
+    pub fill: Color32,
+    pub glow: Color32,
+    pub running: bool,
+    pub effects: bool,
+}
+
+fn paint_fill(painter: &egui::Painter, rect: Rect, fill: Color32, glow_color: Color32) {
+    painter.add(egui::Shape::Mesh(std::sync::Arc::new(soft_edge_glow(rect, 4.0, 5.0, glow_color))));
+    let fill_top = lerp_color(fill, Color32::WHITE, 0.24);
+    let fill_bottom = lerp_color(fill, Color32::BLACK, 0.08);
+    painter.add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(rect, 4.0, fill_top, fill_bottom))));
+}
+
+pub fn progress_bar(ui: &mut Ui, bar: ProgressBar) {
+    let ProgressBar { id, fraction, indeterminate, fill, glow, running, effects } = bar;
     let width = ui.available_width().max(10.0);
     let (rect, _response) = ui.allocate_exact_size(vec2(width, 8.0), Sense::hover());
     let painter = ui.painter();
@@ -896,20 +897,7 @@ pub fn progress_bar(
                 pos2(x0, rect.top()),
                 pos2(x1, rect.bottom()),
             );
-            painter.add(egui::Shape::Mesh(std::sync::Arc::new(soft_edge_glow(
-                seg,
-                4.0,
-                5.0,
-                glow_color,
-            ))));
-            let fill_top = lerp_color(fill, Color32::WHITE, 0.24);
-            let fill_bottom = lerp_color(fill, Color32::BLACK, 0.08);
-            painter.add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(
-                seg,
-                4.0,
-                fill_top,
-                fill_bottom,
-            ))));
+            paint_fill(painter, seg, fill, glow_color);
         }
     } else {
         let animated = ui.ctx().animate_value_with_time(id, fraction.clamp(0.0, 1.0), 0.35);
@@ -918,20 +906,7 @@ pub fn progress_bar(
                 rect.min,
                 vec2(rect.width() * animated, rect.height()),
             );
-            painter.add(egui::Shape::Mesh(std::sync::Arc::new(soft_edge_glow(
-                fill_rect,
-                4.0,
-                5.0,
-                glow_color,
-            ))));
-            let fill_top = lerp_color(fill, Color32::WHITE, 0.24);
-            let fill_bottom = lerp_color(fill, Color32::BLACK, 0.08);
-            painter.add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(
-                fill_rect,
-                4.0,
-                fill_top,
-                fill_bottom,
-            ))));
+            paint_fill(painter, fill_rect, fill, glow_color);
             if running && animated > 0.04 {
                 let time = ui.ctx().input(|i| i.time) as f32;
                 let glare = Color32::from_rgba_unmultiplied(255, 255, 255, 66);
@@ -990,7 +965,6 @@ pub fn short_text(text: &str, max_chars: usize) -> String {
     }
 }
 
-#[allow(dead_code)]
 pub fn short_path(path: &str, max_chars: usize) -> String {
     let chars: Vec<char> = path.chars().collect();
     if chars.len() <= max_chars {

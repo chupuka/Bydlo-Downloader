@@ -284,23 +284,19 @@ pub fn apply_fonts(ctx: &Context) {
             std::sync::Arc::new(egui::FontData::from_owned(bold)),
         );
         let mut proportional = vec!["segoe".to_string(), "segoe-bold".to_string()];
-        let japanese_path = [r"C:\Windows\Fonts\YuGothR.ttc", r"C:\Windows\Fonts\meiryo.ttc"]
+        let japanese = [r"C:\Windows\Fonts\YuGothR.ttc", r"C:\Windows\Fonts\meiryo.ttc"]
             .iter()
             .find_map(|path| std::fs::read(path).ok());
-        if let Some(bytes) = japanese_path {
-            defs.font_data
-                .insert("yu-gothic".to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            proportional.push("yu-gothic".to_string());
-        }
-        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\msyh.ttc") {
-            defs.font_data
-                .insert("msyh".to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            proportional.push("msyh".to_string());
-        }
-        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
-            defs.font_data
-                .insert("segui-emoji".to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            proportional.push("segui-emoji".to_string());
+        let optional = [
+            ("yu-gothic", japanese),
+            ("msyh", std::fs::read(r"C:\Windows\Fonts\msyh.ttc").ok()),
+            ("segui-emoji", std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf").ok()),
+        ];
+        for (name, bytes) in optional {
+            if let Some(bytes) = bytes {
+                defs.font_data.insert(name.to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                proportional.push(name.to_string());
+            }
         }
         defs.families.insert(egui::FontFamily::Proportional, proportional);
         defs.families.insert(

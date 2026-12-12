@@ -16,7 +16,7 @@ use crate::theme::{
     lerp_color,
 };
 use crate::widgets::{
-    animated_accent, animated_button, animated_button_width, animated_button_with_rect,
+    ProgressBar, animated_accent, animated_button, animated_button_width, animated_button_with_rect,
     animated_color, card, card_with_status, cover_image, paint_cover_backdrop, paint_window_glow,
     pill, placeholder_line, progress_bar, proxy_checkbox, segmented_control, shimmer_placeholder,
     short_path, short_text, speed_wave, static_placeholder, status_dot,
@@ -146,6 +146,17 @@ fn format_duration(secs: u64) -> String {
     } else {
         format!("{}:{:02}", secs / 60, secs % 60)
     }
+}
+
+fn media_meta(info: &MediaInfo) -> String {
+    let mut meta: Vec<String> = Vec::new();
+    if !info.channel.is_empty() {
+        meta.push(info.channel.clone());
+    }
+    if let Some(secs) = info.duration_secs {
+        meta.push(format_duration(secs));
+    }
+    meta.join(" • ")
 }
 
 fn blurred_cover(img: &image::DynamicImage) -> egui::ColorImage {
@@ -320,6 +331,11 @@ impl BydloApp {
     fn reset_media_accent(&mut self) {
         self.target_accent = ACCENT;
         self.media_accent = ACCENT;
+    }
+
+    fn clear_media_textures(&mut self) {
+        self.media_texture = None;
+        self.media_blur_texture = None;
     }
 
     fn fill_tasks_from_preview(&mut self, url: &str, info: Option<MediaInfo>, accent: Option<Color32>) -> Vec<u64> {
@@ -543,7 +559,7 @@ impl BydloApp {
                         self.media_thumbnail_pending = false;
                         self.media_thumbnail_since = None;
                         self.media_info = None;
-                        self.media_texture = None; self.media_blur_texture = None;
+                        self.clear_media_textures();
                         self.reset_media_accent();
                         self.push_log(format!("Не удалось получить информацию о видео: {message}"));
                     }
@@ -612,7 +628,7 @@ impl BydloApp {
                 }
                 self.media_url.clear();
                 self.media_info = None;
-                self.media_texture = None; self.media_blur_texture = None;
+                self.clear_media_textures();
                 self.media_fetching = false;
                 self.media_thumbnail_pending = false;
                 self.media_thumbnail_since = None;
@@ -634,7 +650,7 @@ impl BydloApp {
         let url = self.url.trim().to_string();
         self.media_url = url.clone();
         self.media_info = None;
-        self.media_texture = None; self.media_blur_texture = None;
+        self.clear_media_textures();
         self.media_fetching = true;
         self.media_thumbnail_pending = true;
         self.media_thumbnail_since = Some(Instant::now());
@@ -698,9 +714,7 @@ impl BydloApp {
             cookies: self.cookies.clone(),
             dest_dir: self.dest_dir.clone(),
         };
-        let mut task = DownloadTask::new(id, url.clone(), self.preset, self.dest_dir.clone());
-        task.proxy = spec.proxy.clone();
-        task.cookies = self.cookies.clone();
+        let mut task = DownloadTask::from_spec(&spec);
         if self.media_url == url {
             if let Some(info) = &self.media_info {
                 if !info.title.is_empty() {
@@ -765,9 +779,7 @@ impl BydloApp {
             cookies: cookies.clone(),
             dest_dir: dest_dir.clone(),
         };
-        let mut task = DownloadTask::new(new_id, url.clone(), preset, dest_dir);
-        task.proxy = proxy;
-        task.cookies = cookies;
+        let mut task = DownloadTask::from_spec(&spec);
         task.channel = channel;
         task.duration_secs = duration_secs;
         task.texture = texture;
@@ -897,7 +909,6 @@ impl BydloApp {
                         Color32::WHITE,
                     );
                     ui.label(RichText::new("Bydlo").strong().size(15.0));
-                    ui.label(RichText::new("менеджер загрузок").size(12.0).color(WEAK_TEXT));
                     let buttons_w = 34.0 * 3.0 + 20.0;
                     let viewport_w = ui.ctx().input(|i| i.viewport_rect()).width();
                     let content_w = (viewport_w - 40.0).max(0.0);
@@ -1117,17 +1128,9 @@ impl BydloApp {
                     ui.vertical(|ui| {
                         if let Some(info) = &info {
                             ui.label(RichText::new(info.title.clone()).strong().size(14.0));
-                            let mut meta: Vec<String> = Vec::new();
-                            if !info.channel.is_empty() {
-                                meta.push(info.channel.clone());
-                            }
-                            if let Some(secs) = info.duration_secs {
-                                meta.push(format_duration(secs));
-                            }
+                            let meta = media_meta(info);
                             if !meta.is_empty() {
-                                ui.label(
-                                    RichText::new(meta.join(" • ")).size(12.0).color(WEAK_TEXT),
-                                );
+                                ui.label(RichText::new(meta).size(12.0).color(WEAK_TEXT));
                             }
                             ui.add_space(4.0);
                             ui.label(
@@ -1169,15 +1172,9 @@ impl BydloApp {
                 }
                 ui.vertical(|ui| {
                     ui.label(RichText::new(info.title.clone()).strong().size(14.0));
-                    let mut meta: Vec<String> = Vec::new();
-                    if !info.channel.is_empty() {
-                        meta.push(info.channel.clone());
-                    }
-                    if let Some(secs) = info.duration_secs {
-                        meta.push(format_duration(secs));
-                    }
+                    let meta = media_meta(&info);
                     if !meta.is_empty() {
-                        ui.label(RichText::new(meta.join(" • ")).size(12.0).color(WEAK_TEXT));
+                        ui.label(RichText::new(meta).size(12.0).color(WEAK_TEXT));
                     }
                 });
             });
@@ -1316,16 +1313,15 @@ impl BydloApp {
                 match task.status {
                     TaskStatus::Running | TaskStatus::Merging => {
                         ui.add_space(4.0);
-                        progress_bar(
-                            ui,
-                            Id::unique(("task-progress", task.id)),
-                            task.percent / 100.0,
-                            task.status == TaskStatus::Merging,
-                            color,
-                            task.accent,
-                            task.status == TaskStatus::Running,
-                            effects_enabled,
-                        );
+                        progress_bar(ui, ProgressBar {
+                            id: Id::unique(("task-progress", task.id)),
+                            fraction: task.percent / 100.0,
+                            indeterminate: task.status == TaskStatus::Merging,
+                            fill: color,
+                            glow: task.accent,
+                            running: task.status == TaskStatus::Running,
+                            effects: effects_enabled,
+                        });
                         ui.horizontal(|ui| {
                             ui.label(format!("{:.1}%", task.percent));
                             let details = if task.status == TaskStatus::Merging {

@@ -14,12 +14,12 @@ pub async fn send_event(tx: &Sender<WorkerEvent>, ctx: &egui::Context, event: Wo
 }
 
 #[cfg(windows)]
-fn no_window(cmd: &mut tokio::process::Command) {
+pub(crate) fn no_window(cmd: &mut tokio::process::Command) {
     cmd.creation_flags(0x08000000);
 }
 
 #[cfg(not(windows))]
-fn no_window(_cmd: &mut tokio::process::Command) {}
+pub(crate) fn no_window(_cmd: &mut tokio::process::Command) {}
 
 fn base_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
@@ -77,27 +77,21 @@ pub async fn ffmpeg_version() -> Option<String> {
     short_ffmpeg_version(&line)
 }
 
+async fn report_version(tx: &Sender<WorkerEvent>, ctx: &egui::Context, version: &Option<String>, found_prefix: &str, missing: &str) {
+    let message = match version {
+        Some(v) => format!("{found_prefix}{v}"),
+        None => missing.to_string(),
+    };
+    send_event(tx, ctx, WorkerEvent::Log(message)).await;
+}
+
 async fn check_versions(tx: Sender<WorkerEvent>, ctx: egui::Context) {
     send_event(&tx, &ctx, WorkerEvent::Log("Проверка версий yt-dlp и ffmpeg…".to_string())).await;
     let yt = yt_version().await;
-    match &yt {
-        Some(v) => {
-            send_event(&tx, &ctx, WorkerEvent::Log(format!("Найден yt-dlp {v}"))).await;
-        }
-        None => {
-            send_event(&tx, &ctx, WorkerEvent::Log("yt-dlp не найден в PATH и в локальной bin/".to_string())).await;
-        }
-    }
+    report_version(&tx, &ctx, &yt, "Найден yt-dlp ", "yt-dlp не найден в PATH и в локальной bin/").await;
     send_event(&tx, &ctx, WorkerEvent::YtVersion(yt)).await;
     let ff = ffmpeg_version().await;
-    match &ff {
-        Some(v) => {
-            send_event(&tx, &ctx, WorkerEvent::Log(format!("Найден {v}"))).await;
-        }
-        None => {
-            send_event(&tx, &ctx, WorkerEvent::Log("ffmpeg не найден в PATH и в локальной bin/".to_string())).await;
-        }
-    }
+    report_version(&tx, &ctx, &ff, "Найден ", "ffmpeg не найден в PATH и в локальной bin/").await;
     send_event(&tx, &ctx, WorkerEvent::FfmpegVersion(ff)).await;
 }
 
@@ -107,6 +101,22 @@ pub fn spawn_version_checks(rt: &tokio::runtime::Runtime, tx: Sender<WorkerEvent
     });
 }
 
+fn spawn_stderr(stderr: tokio::process::ChildStderr, tx: Sender<WorkerEvent>, ctx: egui::Context) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut last_error = String::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("ERROR:") {
+                last_error = line.clone();
+            }
+            if !line.trim().is_empty() {
+                send_event(&tx, &ctx, WorkerEvent::Log(line)).await;
+            }
+        }
+        last_error
+    })
+}
+
 async fn stream_command(program: &Path, args: &[String], tx: &Sender<WorkerEvent>, ctx: &egui::Context) -> Result<i32, String> {
     let mut cmd = base_command(program);
     cmd.args(args);
@@ -114,17 +124,7 @@ async fn stream_command(program: &Path, args: &[String], tx: &Sender<WorkerEvent
         .spawn()
         .map_err(|e| format!("не удалось запустить {}: {e}", program.display()))?;
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout")).lines();
-    let stderr = child.stderr.take().expect("stderr");
-    let err_tx = tx.clone();
-    let err_ctx = ctx.clone();
-    let err_handle = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if !line.trim().is_empty() {
-                send_event(&err_tx, &err_ctx, WorkerEvent::Log(line)).await;
-            }
-        }
-    });
+    let err_handle = spawn_stderr(child.stderr.take().expect("stderr"), tx.clone(), ctx.clone());
     while let Ok(Some(line)) = stdout.next_line().await {
         if !line.trim().is_empty() {
             send_event(tx, ctx, WorkerEvent::Log(line)).await;
@@ -246,9 +246,8 @@ pub fn parse_progress(line: &str) -> Option<ProgressData> {
     })
 }
 
-fn destination_path(line: &str) -> Option<PathBuf> {
-    let (_, rest) = line.split_once("Destination:")?;
-    let path = rest.trim().trim_matches('"');
+fn clean_path(raw: &str) -> Option<PathBuf> {
+    let path = raw.trim().trim_matches('"').trim();
     if path.is_empty() {
         None
     } else {
@@ -256,14 +255,12 @@ fn destination_path(line: &str) -> Option<PathBuf> {
     }
 }
 
+fn destination_path(line: &str) -> Option<PathBuf> {
+    clean_path(line.split_once("Destination:")?.1)
+}
+
 fn final_path(line: &str) -> Option<PathBuf> {
-    let rest = line.strip_prefix("FINAL_PATH:")?;
-    let path = rest.trim().trim_matches('"').trim();
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
-    }
+    clean_path(line.strip_prefix("FINAL_PATH:")?)
 }
 
 fn quoted_path(line: &str) -> Option<PathBuf> {
@@ -344,6 +341,16 @@ fn assign_to_kill_on_close_job(_child: &tokio::process::Child) -> Option<Process
     None
 }
 
+async fn emit_destination(tx: &Sender<WorkerEvent>, ctx: &egui::Context, id: u64, path: PathBuf, last: &mut Option<PathBuf>) {
+    *last = Some(path.clone());
+    send_event(tx, ctx, WorkerEvent::TaskDestination { id, path }).await;
+}
+
+async fn emit_stage(tx: &Sender<WorkerEvent>, ctx: &egui::Context, id: u64, stage: &str, line: String) {
+    send_event(tx, ctx, WorkerEvent::TaskStage { id, stage: stage.to_string() }).await;
+    send_event(tx, ctx, WorkerEvent::Log(line)).await;
+}
+
 async fn run_download(tx: Sender<WorkerEvent>, ctx: egui::Context, spec: DownloadSpec) {
     let mut args: Vec<String> = vec![
         "--newline".to_string(),
@@ -387,35 +394,11 @@ async fn run_download(tx: Sender<WorkerEvent>, ctx: egui::Context, spec: Downloa
     };
     let _job = assign_to_kill_on_close_job(&child);
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout")).lines();
-    let stderr = child.stderr.take().expect("stderr");
-    let err_tx = tx.clone();
-    let err_ctx = ctx.clone();
-    let err_handle = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        let mut last_error = String::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.contains("ERROR:") {
-                last_error = line.clone();
-            }
-            if !line.trim().is_empty() {
-                send_event(&err_tx, &err_ctx, WorkerEvent::Log(line)).await;
-            }
-        }
-        last_error
-    });
+    let err_handle = spawn_stderr(child.stderr.take().expect("stderr"), tx.clone(), ctx.clone());
     let mut last_destination: Option<PathBuf> = None;
     while let Ok(Some(line)) = stdout.next_line().await {
         if let Some(path) = final_path(&line) {
-            last_destination = Some(path.clone());
-            send_event(
-                &tx,
-                &ctx,
-                WorkerEvent::TaskDestination {
-                    id: spec.id,
-                    path,
-                },
-            )
-            .await;
+            emit_destination(&tx, &ctx, spec.id, path, &mut last_destination).await;
             continue;
         }
         if let Some(info) = parse_progress(&line) {
@@ -436,78 +419,24 @@ async fn run_download(tx: Sender<WorkerEvent>, ctx: egui::Context, spec: Downloa
         }
         if line.contains("Merging formats into") || line.contains("[Merger]") {
             if let Some(path) = quoted_path(&line) {
-                last_destination = Some(path.clone());
-                send_event(
-                    &tx,
-                    &ctx,
-                    WorkerEvent::TaskDestination {
-                        id: spec.id,
-                        path,
-                    },
-                )
-                .await;
+                emit_destination(&tx, &ctx, spec.id, path, &mut last_destination).await;
             }
-            send_event(
-                &tx,
-                &ctx,
-                WorkerEvent::TaskStage {
-                    id: spec.id,
-                    stage: "Склейка через FFmpeg".to_string(),
-                },
-            )
-            .await;
-            send_event(&tx, &ctx, WorkerEvent::Log(line)).await;
+            emit_stage(&tx, &ctx, spec.id, "Склейка через FFmpeg", line).await;
             continue;
         }
         if line.contains("[ExtractAudio]") {
             if let Some(path) = destination_path(&line) {
-                last_destination = Some(path.clone());
-                send_event(
-                    &tx,
-                    &ctx,
-                    WorkerEvent::TaskDestination {
-                        id: spec.id,
-                        path,
-                    },
-                )
-                .await;
+                emit_destination(&tx, &ctx, spec.id, path, &mut last_destination).await;
             }
-            send_event(
-                &tx,
-                &ctx,
-                WorkerEvent::TaskStage {
-                    id: spec.id,
-                    stage: "Извлечение аудио (FFmpeg)".to_string(),
-                },
-            )
-            .await;
-            send_event(&tx, &ctx, WorkerEvent::Log(line)).await;
+            emit_stage(&tx, &ctx, spec.id, "Извлечение аудио (FFmpeg)", line).await;
             continue;
         }
         if line.contains("[Fixup]") {
-            send_event(
-                &tx,
-                &ctx,
-                WorkerEvent::TaskStage {
-                    id: spec.id,
-                    stage: "Исправление файла".to_string(),
-                },
-            )
-            .await;
-            send_event(&tx, &ctx, WorkerEvent::Log(line)).await;
+            emit_stage(&tx, &ctx, spec.id, "Исправление файла", line).await;
             continue;
         }
         if let Some(path) = destination_path(&line) {
-            last_destination = Some(path.clone());
-            send_event(
-                &tx,
-                &ctx,
-                WorkerEvent::TaskDestination {
-                    id: spec.id,
-                    path,
-                },
-            )
-            .await;
+            emit_destination(&tx, &ctx, spec.id, path, &mut last_destination).await;
             send_event(&tx, &ctx, WorkerEvent::Log(line)).await;
             continue;
         }
@@ -639,7 +568,7 @@ async fn run_metadata_fetch(
     )
     .await;
     if !thumbnail_url.is_empty() {
-        let client = reqwest::Client::builder().user_agent("bydlo").build();
+        let client = crate::tools::http_client();
         if let Ok(client) = client {
             if let Ok(response) = client.get(&thumbnail_url).send().await {
                 if response.status().is_success() {
@@ -674,32 +603,25 @@ pub fn spawn_metadata_fetch(
     .abort_handle()
 }
 
-pub fn spawn_download(
-    rt: &tokio::runtime::Runtime,
-    tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
-    spec: DownloadSpec,
-) -> tokio::task::AbortHandle {
+fn spawn_task(rt: &tokio::runtime::Runtime, tx: Sender<WorkerEvent>, ctx: egui::Context, spec: DownloadSpec, retry: bool) -> tokio::task::AbortHandle {
     rt.spawn(async move {
+        if retry {
+            let program = find_program("yt-dlp");
+            let mut cmd = base_command(&program);
+            cmd.arg("--rm-cache-dir");
+            let _ = cmd.output().await;
+        }
         run_download(tx, ctx, spec).await;
     })
     .abort_handle()
 }
 
-pub fn spawn_retry_download(
-    rt: &tokio::runtime::Runtime,
-    tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
-    spec: DownloadSpec,
-) -> tokio::task::AbortHandle {
-    rt.spawn(async move {
-        let program = find_program("yt-dlp");
-        let mut cmd = base_command(&program);
-        cmd.arg("--rm-cache-dir");
-        let _ = cmd.output().await;
-        run_download(tx, ctx, spec).await;
-    })
-    .abort_handle()
+pub fn spawn_download(rt: &tokio::runtime::Runtime, tx: Sender<WorkerEvent>, ctx: egui::Context, spec: DownloadSpec) -> tokio::task::AbortHandle {
+    spawn_task(rt, tx, ctx, spec, false)
+}
+
+pub fn spawn_retry_download(rt: &tokio::runtime::Runtime, tx: Sender<WorkerEvent>, ctx: egui::Context, spec: DownloadSpec) -> tokio::task::AbortHandle {
+    spawn_task(rt, tx, ctx, spec, true)
 }
 
 #[cfg(test)]

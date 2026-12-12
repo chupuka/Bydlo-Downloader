@@ -102,7 +102,6 @@ impl TaskStatus {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct DownloadTask {
     pub id: u64,
     pub url: String,
@@ -129,16 +128,16 @@ pub struct DownloadTask {
 }
 
 impl DownloadTask {
-    pub fn new(id: u64, url: String, preset: Preset, dest_dir: PathBuf) -> Self {
+    pub fn from_spec(spec: &DownloadSpec) -> Self {
         Self {
-            id,
-            url: url.clone(),
-            title: url,
-            preset_label: preset.label(),
-            preset,
-            proxy: None,
-            cookies: CookiesSource::None,
-            dest_dir,
+            id: spec.id,
+            url: spec.url.clone(),
+            title: spec.url.clone(),
+            preset_label: spec.preset.label(),
+            preset: spec.preset,
+            proxy: spec.proxy.clone(),
+            cookies: spec.cookies.clone(),
+            dest_dir: spec.dest_dir.clone(),
             status: TaskStatus::Running,
             stage: "Скачивание".to_string(),
             percent: 0.0,
