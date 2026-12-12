@@ -13,14 +13,21 @@ pub async fn send_event(tx: &Sender<WorkerEvent>, ctx: &egui::Context, event: Wo
     ctx.request_repaint();
 }
 
+#[cfg(windows)]
+fn no_window(cmd: &mut tokio::process::Command) {
+    cmd.creation_flags(0x08000000);
+}
+
+#[cfg(not(windows))]
+fn no_window(_cmd: &mut tokio::process::Command) {}
+
 fn base_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    no_window(&mut cmd);
     cmd
 }
 
@@ -41,7 +48,17 @@ pub async fn yt_version() -> Option<String> {
 pub fn short_ffmpeg_version(line: &str) -> Option<String> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() >= 3 && tokens[0] == "ffmpeg" && tokens[1] == "version" {
-        let version = tokens[2].split('-').next().unwrap_or(tokens[2]);
+        let raw = tokens[2];
+        let mut segments = raw.split('-');
+        let first = segments.next().unwrap_or(raw);
+        let version = if first == "N" || first == "n" {
+            match segments.next() {
+                Some(second) if !second.is_empty() => format!("n{second}"),
+                _ => first.to_string(),
+            }
+        } else {
+            first.to_string()
+        };
         Some(format!("ffmpeg {version}"))
     } else {
         Some(line.chars().take(48).collect())
@@ -668,6 +685,10 @@ mod tests {
         assert_eq!(
             short_ffmpeg_version("ffmpeg version 7.1.1-full_build-www.gyan.dev Copyright"),
             Some("ffmpeg 7.1.1".to_string())
+        );
+        assert_eq!(
+            short_ffmpeg_version("ffmpeg version N-9.1-34-g0cad0744d7-20261211 Copyright (c) 2000-2026 the FFmpeg developers"),
+            Some("ffmpeg n9.1".to_string())
         );
     }
 

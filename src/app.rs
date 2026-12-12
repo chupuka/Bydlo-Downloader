@@ -36,6 +36,8 @@ enum TaskAction {
     Remove(u64),
     Retry(u64),
     OpenFolder(PathBuf),
+    CopyToClipboard(u64),
+    Recycle(u64),
 }
 
 pub struct BydloApp {
@@ -1269,24 +1271,59 @@ impl BydloApp {
                     }
                     TaskStatus::Done => {
                         ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            if animated_button(ui, "Открыть папку", false, true) {
-                                let target = task
-                                    .output_path
-                                    .clone()
-                                    .unwrap_or_else(|| task.dest_dir.clone());
-                                action = Some(TaskAction::OpenFolder(target));
-                            }
-                            if animated_button(ui, "Убрать", false, true) {
-                                action = Some(TaskAction::Remove(task.id));
-                            }
-                        });
-                        if let Some(path) = &task.output_path {
+                        if task.deleted_to_trash {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Удалено в корзину")
+                                        .size(12.5)
+                                        .color(color),
+                                );
+                                if animated_button(ui, "Убрать", false, true) {
+                                    action = Some(TaskAction::Remove(task.id));
+                                }
+                            });
+                        } else if let Some(path) = &task.output_path {
+                            let copy_label = match task.copied_at {
+                                Some(copied_at)
+                                    if copied_at.elapsed() < Duration::from_millis(1500) =>
+                                {
+                                    ui.ctx().request_repaint_after(
+                                        Duration::from_millis(1500)
+                                            .saturating_sub(copied_at.elapsed()),
+                                    );
+                                    "Скопировано!"
+                                }
+                                _ => "В буфер",
+                            };
+                            ui.horizontal(|ui| {
+                                if animated_button(ui, copy_label, false, true) {
+                                    action = Some(TaskAction::CopyToClipboard(task.id));
+                                }
+                                if animated_button(ui, "В корзину", false, true) {
+                                    action = Some(TaskAction::Recycle(task.id));
+                                }
+                                if animated_button(ui, "Открыть папку", false, true) {
+                                    action = Some(TaskAction::OpenFolder(path.clone()));
+                                }
+                                if animated_button(ui, "Убрать", false, true) {
+                                    action = Some(TaskAction::Remove(task.id));
+                                }
+                            });
                             ui.label(
                                 RichText::new(short_text(&path.display().to_string(), 96))
                                     .size(11.5)
                                     .color(WEAK_TEXT),
                             );
+                        } else {
+                            ui.horizontal(|ui| {
+                                if animated_button(ui, "Открыть папку", false, true) {
+                                    action =
+                                        Some(TaskAction::OpenFolder(task.dest_dir.clone()));
+                                }
+                                if animated_button(ui, "Убрать", false, true) {
+                                    action = Some(TaskAction::Remove(task.id));
+                                }
+                            });
                         }
                     }
                     TaskStatus::Failed => {
@@ -1331,7 +1368,44 @@ impl BydloApp {
                 TaskAction::Cancel(id) => self.cancel_task(id),
                 TaskAction::Remove(id) => self.remove_task(id),
                 TaskAction::Retry(id) => self.retry_task(id, &ctx),
-                TaskAction::OpenFolder(path) => tools::open_folder(&path),
+                TaskAction::OpenFolder(target) => {
+                    if target.is_file() {
+                        tools::open_file_in_explorer(&target);
+                    } else {
+                        tools::open_folder(&target);
+                    }
+                }
+                TaskAction::CopyToClipboard(id) => {
+                    let path = self
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.output_path.clone());
+                    if let Some(path) = path {
+                        if tools::copy_file_to_clipboard(&path) {
+                            if let Some(task) = self.task_mut(id) {
+                                task.copied_at = Some(Instant::now());
+                            }
+                            ctx.request_repaint_after(Duration::from_millis(1500));
+                        }
+                    }
+                }
+                TaskAction::Recycle(id) => {
+                    let path = self
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.output_path.clone());
+                    if let Some(path) = path {
+                        if tools::recycle_file(&path) {
+                            if let Some(task) = self.task_mut(id) {
+                                task.deleted_to_trash = true;
+                                task.stage = "Удалено в корзину".to_string();
+                                task.copied_at = None;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

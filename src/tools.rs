@@ -9,6 +9,23 @@ use crate::worker::{ffmpeg_version, format_bytes, send_event};
 
 const FFMPEG_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 
+#[cfg(windows)]
+fn no_window(cmd: &mut tokio::process::Command) {
+    cmd.creation_flags(0x08000000);
+}
+
+#[cfg(not(windows))]
+fn no_window(_cmd: &mut tokio::process::Command) {}
+
+#[cfg(windows)]
+fn no_window_std(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x08000000);
+}
+
+#[cfg(not(windows))]
+fn no_window_std(_cmd: &mut std::process::Command) {}
+
 pub fn find_in_path(file_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -255,11 +272,9 @@ fn ffmpeg_date_from_url(url: &str) -> Option<String> {
 
 async fn check_yt_update_available() -> Option<bool> {
     let program = find_program("yt-dlp");
-    let output = tokio::process::Command::new(&program)
-        .arg("--version")
-        .output()
-        .await
-        .ok()?;
+    let mut cmd = tokio::process::Command::new(&program);
+    no_window(&mut cmd);
+    let output = cmd.arg("--version").output().await.ok()?;
     if !output.status.success() {
         return None;
     }
@@ -289,11 +304,9 @@ async fn check_yt_update_available() -> Option<bool> {
 
 async fn check_ffmpeg_update_available() -> Option<bool> {
     let program = find_program("ffmpeg");
-    let output = tokio::process::Command::new(&program)
-        .arg("-version")
-        .output()
-        .await
-        .ok()?;
+    let mut cmd = tokio::process::Command::new(&program);
+    no_window(&mut cmd);
+    let output = cmd.arg("-version").output().await.ok()?;
     if !output.status.success() {
         return None;
     }
@@ -333,6 +346,7 @@ pub fn open_folder(path: &Path) {
     #[cfg(windows)]
     {
         let mut cmd = std::process::Command::new("explorer.exe");
+        no_window_std(&mut cmd);
         if path.is_file() {
             cmd.arg(format!("/select,{}", path.display()));
         } else {
@@ -347,8 +361,98 @@ pub fn open_folder(path: &Path) {
         } else {
             path.to_path_buf()
         };
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        let mut cmd = std::process::Command::new("xdg-open");
+        no_window_std(&mut cmd);
+        let _ = cmd.arg(dir).spawn();
     }
+}
+
+#[allow(dead_code)]
+pub fn open_file_in_explorer(path: &std::path::Path) {
+    let mut cmd = std::process::Command::new("explorer");
+    no_window_std(&mut cmd);
+    let _ = cmd.arg(format!("/select,{}", path.display())).spawn();
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Ole::CF_HDROP;
+    if !path.exists() {
+        return false;
+    }
+    let mut data: Vec<u8> = Vec::new();
+    data.extend_from_slice(&20u32.to_le_bytes());
+    data.extend_from_slice(&[0u8; 8]);
+    data.extend_from_slice(&0i32.to_le_bytes());
+    data.extend_from_slice(&1i32.to_le_bytes());
+    for unit in path.as_os_str().encode_wide() {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if hglobal.is_null() {
+            return false;
+        }
+        let locked = GlobalLock(hglobal);
+        if locked.is_null() {
+            let _ = GlobalFree(hglobal);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), locked as *mut u8, data.len());
+        let _ = GlobalUnlock(hglobal);
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            let _ = GlobalFree(hglobal);
+            return false;
+        }
+        let mut success = false;
+        if EmptyClipboard() != 0 {
+            if SetClipboardData(CF_HDROP as u32, hglobal).is_null() {
+                let _ = GlobalFree(hglobal);
+            } else {
+                success = true;
+            }
+        } else {
+            let _ = GlobalFree(hglobal);
+        }
+        let _ = CloseClipboard();
+        success
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn copy_file_to_clipboard(_path: &std::path::Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn recycle_file(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, SHFileOperationW, SHFILEOPSTRUCTW};
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+    unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_DELETE;
+        op.pFrom = wide.as_ptr();
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) as u16;
+        SHFileOperationW(&mut op) == 0
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn recycle_file(_path: &std::path::Path) -> bool {
+    false
 }
 
 #[cfg(test)]
