@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{
-    CentralPanel, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
+    CentralPanel, Color32, ComboBox, CornerRadius, CursorIcon, Frame, Id, Key,
     Margin, Panel, PointerButton, Pos2, Rect, ResizeDirection, RichText, ScrollArea, Sense,
     Stroke, StrokeKind, TextEdit, TextureHandle, Ui, ViewportCommand, pos2, vec2,
 };
@@ -12,11 +12,11 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::models::{CookiesSource, DownloadSpec, DownloadTask, MediaInfo, Preset, TaskStatus, WorkerEvent};
 use crate::theme::{
-    ACCENT, ACCENT_DARK, BG, BORDER, DANGER, DOT_BAD, DOT_OK, PANEL, SUCCESS, WARNING, WEAK_TEXT,
+    ACCENT, BG, BORDER, DANGER, DOT_BAD, DOT_OK, PANEL, SUCCESS, WARNING, WEAK_TEXT,
     lerp_color,
 };
 use crate::widgets::{
-    ProgressBar, animated_accent, animated_button, animated_button_width, animated_button_with_rect,
+    ProgressBar, animated_accent, animated_button, animated_button_width, animated_button_with_rect, app_logo,
     animated_color, card, card_with_status, cover_image, paint_cover_backdrop, paint_window_glow,
     pill, placeholder_line, progress_bar, proxy_checkbox, segmented_control, shimmer_placeholder,
     short_path, short_text, speed_wave, static_placeholder, status_dot,
@@ -898,16 +898,7 @@ impl BydloApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (rect, _response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(8), ACCENT_DARK);
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "B",
-                        FontId::proportional(15.0),
-                        Color32::WHITE,
-                    );
+                    app_logo(ui, vec2(28.0, 28.0));
                     ui.label(RichText::new("Bydlo").strong().size(15.0));
                     let buttons_w = 34.0 * 3.0 + 20.0;
                     let viewport_w = ui.ctx().input(|i| i.viewport_rect()).width();

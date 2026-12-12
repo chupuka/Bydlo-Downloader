@@ -935,6 +935,38 @@ pub fn progress_bar(ui: &mut Ui, bar: ProgressBar) {
     }
 }
 
+pub fn app_logo(ui: &mut Ui, size: Vec2) -> Rect {
+    let (rect, _response) = ui.allocate_exact_size(size, Sense::hover());
+    let accent = current_accent(ui.ctx());
+    let radius = size.x.min(size.y) * 0.28;
+    let top = lerp_color(Color32::from_rgb(0x1E, 0x20, 0x30), accent, 0.18);
+    let bottom = Color32::from_rgb(0x10, 0x11, 0x18);
+    let painter = ui.painter();
+    painter.add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(rect, radius, top, bottom))));
+    let glow_center = pos2(rect.center().x, rect.top() + rect.height() * 0.38);
+    painter.circle_filled(glow_center, size.x * 0.26, with_alpha(accent, 70.0));
+    let arrow = lerp_color(Color32::WHITE, accent, 0.28);
+    let cx = rect.center().x;
+    let shaft = Rect::from_min_max(
+        pos2(cx - size.x * 0.045, rect.top() + rect.height() * 0.27),
+        pos2(cx + size.x * 0.045, rect.top() + rect.height() * 0.55),
+    );
+    painter.rect_filled(shaft, CornerRadius::same(2), arrow);
+    let head = vec![
+        pos2(rect.left() + rect.width() * 0.28, rect.top() + rect.height() * 0.48),
+        pos2(rect.right() - rect.width() * 0.28, rect.top() + rect.height() * 0.48),
+        pos2(cx, rect.top() + rect.height() * 0.74),
+    ];
+    painter.add(egui::Shape::convex_polygon(head, arrow, Stroke::NONE));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius.round() as u8),
+        Stroke::new(1.0, lerp_color(BORDER_STRONG, accent, 0.3)),
+        StrokeKind::Inside,
+    );
+    rect
+}
+
 pub fn status_dot(ui: &mut Ui, color: Color32) {
     let (rect, _response) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
