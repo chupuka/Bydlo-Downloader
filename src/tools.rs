@@ -17,12 +17,6 @@ fn no_window(cmd: &mut tokio::process::Command) {
 #[cfg(not(windows))]
 fn no_window(_cmd: &mut tokio::process::Command) {}
 
-#[cfg(windows)]
-fn no_window_std(cmd: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(0x08000000);
-}
-
 #[cfg(not(windows))]
 fn no_window_std(_cmd: &mut std::process::Command) {}
 
@@ -342,17 +336,65 @@ pub fn spawn_latest_version_checks(
     });
 }
 
+#[cfg(windows)]
+fn wide_path_nul(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() >= 4 && wide[..4] == [92, 92, 63, 92] {
+        wide.drain(..4);
+    }
+    wide.push(0);
+    wide
+}
+
+#[cfg(windows)]
+fn shell_open_dir(path: &Path) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = wide_path_nul(path);
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn select_file_in_explorer(path: &Path) -> bool {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let need_uninit = hr_init == 0 || hr_init == 1;
+        let wide = wide_path_nul(path);
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let mut selected = false;
+        if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            selected = hr >= 0;
+            ILFree(pidl);
+        }
+        if need_uninit {
+            CoUninitialize();
+        }
+        selected
+    }
+}
+
 pub fn open_folder(path: &Path) {
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("explorer.exe");
-        no_window_std(&mut cmd);
         if path.is_file() {
-            cmd.arg(format!("/select,{}", path.display()));
+            open_file_in_explorer(path);
         } else {
-            cmd.arg(path);
+            shell_open_dir(path);
         }
-        let _ = cmd.spawn();
     }
     #[cfg(not(windows))]
     {
@@ -369,12 +411,24 @@ pub fn open_folder(path: &Path) {
 
 #[allow(dead_code)]
 pub fn open_file_in_explorer(path: &Path) {
-    if path.is_file() {
-        let mut cmd = std::process::Command::new("explorer");
-        no_window_std(&mut cmd);
-        let _ = cmd.arg(format!("/select,\"{}\"", path.display())).spawn();
-    } else if let Some(parent) = path.parent() {
-        open_folder(parent);
+    #[cfg(windows)]
+    {
+        if path.is_file() {
+            if select_file_in_explorer(path) {
+                return;
+            }
+            if let Some(parent) = path.parent() {
+                shell_open_dir(parent);
+            }
+        } else if path.is_dir() {
+            shell_open_dir(path);
+        } else if let Some(parent) = path.parent() {
+            shell_open_dir(parent);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        open_folder(path);
     }
 }
 
