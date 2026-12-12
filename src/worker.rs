@@ -360,7 +360,6 @@ async fn run_download(tx: Sender<WorkerEvent>, ctx: egui::Context, spec: Downloa
         "--print".to_string(),
         "after_move:FINAL_PATH:%(filepath)s".to_string(),
         "--no-playlist".to_string(),
-        "--force-ipv4".to_string(),
         "--windows-filenames".to_string(),
         "-P".to_string(),
         spec.dest_dir.to_string_lossy().into_owned(),
