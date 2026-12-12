@@ -624,8 +624,8 @@ pub fn card_with_status(accent: Color32, status: Color32, effects: bool) -> Card
     Card::with_status(accent, status, effects)
 }
 
-const LIQUID_W: usize = 96;
-const LIQUID_H: usize = 64;
+const LIQUID_W: usize = 64;
+const LIQUID_H: usize = 48;
 const LIQUID_BASE: (f32, f32, f32) = (13.0, 14.0, 19.0);
 
 fn liquid_mix(base: f32, over: f32, t: f32) -> f32 {

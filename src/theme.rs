@@ -317,41 +317,58 @@ fn widget_visuals(
     }
 }
 
+fn segoe_font_definitions() -> Option<egui::FontDefinitions> {
+    let regular = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok()?;
+    let bold = std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf").ok()?;
+    let mut defs = egui::FontDefinitions::default();
+    defs.font_data.insert(
+        "segoe".to_string(),
+        std::sync::Arc::new(egui::FontData::from_owned(regular)),
+    );
+    defs.font_data.insert(
+        "segoe-bold".to_string(),
+        std::sync::Arc::new(egui::FontData::from_owned(bold)),
+    );
+    defs.families.insert(
+        egui::FontFamily::Proportional,
+        vec!["segoe".to_string(), "segoe-bold".to_string()],
+    );
+    defs.families.insert(
+        egui::FontFamily::Monospace,
+        vec!["segoe".to_string(), "segoe-bold".to_string()],
+    );
+    Some(defs)
+}
+
 pub fn apply_fonts(ctx: &Context) {
-    let regular = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf");
-    let bold = std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf");
-    if let (Ok(regular), Ok(bold)) = (regular, bold) {
-        let mut defs = egui::FontDefinitions::default();
-        defs.font_data.insert(
-            "segoe".to_string(),
-            std::sync::Arc::new(egui::FontData::from_owned(regular)),
-        );
-        defs.font_data.insert(
-            "segoe-bold".to_string(),
-            std::sync::Arc::new(egui::FontData::from_owned(bold)),
-        );
-        let mut proportional = vec!["segoe".to_string(), "segoe-bold".to_string()];
-        let japanese = [r"C:\Windows\Fonts\YuGothR.ttc", r"C:\Windows\Fonts\meiryo.ttc"]
-            .iter()
-            .find_map(|path| std::fs::read(path).ok());
-        let optional = [
-            ("yu-gothic", japanese),
-            ("msyh", std::fs::read(r"C:\Windows\Fonts\msyh.ttc").ok()),
-            ("segui-emoji", std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf").ok()),
-        ];
-        for (name, bytes) in optional {
-            if let Some(bytes) = bytes {
-                defs.font_data.insert(name.to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-                proportional.push(name.to_string());
-            }
-        }
-        defs.families.insert(egui::FontFamily::Proportional, proportional);
-        defs.families.insert(
-            egui::FontFamily::Monospace,
-            vec!["segoe".to_string(), "segoe-bold".to_string()],
-        );
+    if let Some(defs) = segoe_font_definitions() {
         ctx.set_fonts(defs);
     }
+}
+
+pub fn apply_cjk_font(ctx: &Context) -> bool {
+    let bytes = [
+        r"C:\Windows\Fonts\YuGothR.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+    ]
+    .iter()
+    .find_map(|path| std::fs::read(path).ok());
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    let Some(mut defs) = segoe_font_definitions() else {
+        return false;
+    };
+    defs.font_data.insert(
+        "cjk".to_string(),
+        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    if let Some(family) = defs.families.get_mut(&egui::FontFamily::Proportional) {
+        family.push("cjk".to_string());
+    }
+    ctx.set_fonts(defs);
+    true
 }
 
 pub fn apply(ctx: &Context) {

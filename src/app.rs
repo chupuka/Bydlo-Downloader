@@ -45,7 +45,7 @@ enum TaskAction {
 }
 
 pub struct BydloApp {
-    runtime: Runtime,
+    runtime: std::sync::Arc<Runtime>,
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
     yt_version: String,
@@ -99,6 +99,7 @@ pub struct BydloApp {
     media_thumbnail_since: Option<Instant>,
     task_entrance_seen: HashSet<u64>,
     effects_enabled: bool,
+    cjk_font_loaded: bool,
 }
 
 fn config_path() -> PathBuf {
@@ -245,7 +246,7 @@ fn blurred_cover(img: &image::DynamicImage) -> egui::ColorImage {
 
 fn decode_thumbnail(bytes: &[u8], ctx: &egui::Context, url: &str) -> Option<(TextureHandle, Color32, Color32, TextureHandle)> {
     let img = image::load_from_memory(bytes).ok()?;
-    let img = img.thumbnail(336, 189);
+    let img = img.resize(256, 144, image::imageops::FilterType::Triangle);
     let rgba = img.to_rgba8();
     let (accent, secondary_accent) = theme::accent_pair(rgba.as_raw());
     let size = [rgba.width() as usize, rgba.height() as usize];
@@ -295,11 +296,20 @@ fn running_details(task: &DownloadTask) -> String {
 impl BydloApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("bydlo-worker")
-            .build()
-            .expect("Не удалось создать tokio runtime");
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Не удалось создать tokio runtime"),
+        );
+        {
+            let driver = runtime.clone();
+            std::thread::spawn(move || {
+                driver.block_on(async {
+                    std::future::pending::<()>().await;
+                });
+            });
+        }
         let (tx, rx) = channel(512);
         let url = clipboard_url().unwrap_or_default();
         let mut app = Self {
@@ -357,6 +367,7 @@ impl BydloApp {
             media_thumbnail_since: None,
             task_entrance_seen: HashSet::new(),
             effects_enabled: true,
+            cjk_font_loaded: false,
         };
         app.last_clipboard_url = app.url.clone();
         if let Some(config) = load_config() {
@@ -441,6 +452,22 @@ impl BydloApp {
         }
         self.last_clipboard_url = trimmed.to_string();
         self.url = trimmed.to_string();
+    }
+
+    fn check_cjk_font(&mut self, ctx: &egui::Context) {
+        if self.cjk_font_loaded {
+            return;
+        }
+        let has_cjk_title = |title: &str| title.chars().any(|ch| ch as u32 > 0x2E00);
+        let needs = self
+            .media_info
+            .as_ref()
+            .map(|info| has_cjk_title(&info.title))
+            .unwrap_or(false)
+            || self.tasks.iter().any(|task| has_cjk_title(&task.title));
+        if needs && theme::apply_cjk_font(ctx) {
+            self.cjk_font_loaded = true;
+        }
     }
 
     fn push_log(&mut self, line: String) {
@@ -1786,6 +1813,7 @@ impl eframe::App for BydloApp {
         self.handle_edge_resize(ui);
         let focused = ui.ctx().input(|i| i.focused);
         self.check_focus_clipboard(focused);
+        self.check_cjk_font(ui.ctx());
         self.check_url_for_preview(ui.ctx());
         let key = self.config_key_value();
         if key != self.config_key {
