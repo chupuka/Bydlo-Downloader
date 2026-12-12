@@ -5,8 +5,8 @@ use egui::{
 };
 
 use crate::theme::{
-    BORDER, BORDER_STRONG, CARD, CARD_ALT, TEXT, WEAK_TEXT, accent_dark, accent_light, card_frame,
-    complementary, current_accent, lerp_color,
+    BORDER, BORDER_STRONG, CARD, CARD_ALT, GRAIN_SIZE, TEXT, WEAK_TEXT, accent_dark, accent_light,
+    card_frame, complementary, current_accent, grain_texture, lerp_color,
 };
 
 pub fn animated_button_width(ui: &Ui, text: &str) -> f32 {
@@ -332,12 +332,100 @@ fn perimeter_glint_mesh(rect: Rect, radius: f32, color: Color32, time: f32) -> M
     }
 }
 
+fn grain_mesh(rect: Rect, radius: f32, texture_id: TextureId) -> Mesh {
+    let nx = ((rect.width() / 32.0).ceil() as usize).clamp(2, 36);
+    let ny = ((rect.height() / 32.0).ceil() as usize).clamp(2, 24);
+    let mut vertices: Vec<egui::epaint::Vertex> = Vec::with_capacity((nx + 1) * (ny + 1));
+    for j in 0..=ny {
+        let y = rect.top() + rect.height() * j as f32 / ny as f32;
+        for i in 0..=nx {
+            let pos = pos2(rect.left() + rect.width() * i as f32 / nx as f32, y);
+            let inside = smooth01(-rounded_rect_distance(pos, rect, radius) / 3.0);
+            let uv = pos2(
+                (pos.x - rect.left()) / GRAIN_SIZE as f32,
+                (pos.y - rect.top()) / GRAIN_SIZE as f32,
+            );
+            vertices.push(egui::epaint::Vertex {
+                pos,
+                uv,
+                color: Color32::from_white_alpha((255.0 * inside).round() as u8),
+            });
+        }
+    }
+    let row = (nx + 1) as u32;
+    let mut indices: Vec<u32> = Vec::with_capacity(nx * ny * 6);
+    for j in 0..ny as u32 {
+        for i in 0..nx as u32 {
+            let a = j * row + i;
+            let b = a + 1;
+            let c = a + row + 1;
+            let d = a + row;
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    Mesh {
+        indices,
+        vertices,
+        texture_id,
+    }
+}
+
+fn corner_spot_mesh(rect: Rect, radius: f32, color: Color32, time: f32) -> Mesh {
+    let center = pos2(
+        rect.left() + rect.width() * 0.08,
+        rect.bottom() - rect.height() * 0.04,
+    );
+    let radius_x = (rect.width() * 0.55).max(30.0);
+    let radius_y = (rect.height() * 0.9).max(24.0);
+    let pulse = 0.85 + 0.15 * (time * 0.9).sin();
+    let nx = ((rect.width() / 24.0).ceil() as usize).clamp(8, 48);
+    let ny = ((rect.height() / 24.0).ceil() as usize).clamp(4, 28);
+    grid_mesh(rect, nx, ny, |pos| {
+        let dx = (pos.x - center.x) / radius_x;
+        let dy = (pos.y - center.y) / radius_y;
+        let distance = (dx * dx + dy * dy).sqrt();
+        let falloff = (1.0 - distance).clamp(0.0, 1.0);
+        let inside = smooth01(-rounded_rect_distance(pos, rect, radius) / 4.0);
+        with_alpha(color, 42.0 * falloff * falloff * pulse * inside)
+    })
+}
+
+fn inner_bevel_meshes(rect: Rect, radius: f32) -> Vec<Mesh> {
+    let mut meshes = Vec::new();
+    if rect.width() > radius * 2.0 + 8.0 {
+        let strip = Rect::from_min_max(
+            pos2(rect.left() + radius, rect.top()),
+            pos2(rect.right() - radius, rect.top() + 3.0),
+        );
+        meshes.push(grid_mesh(strip, 32, 1, |pos| {
+            let horizontal = ((pos.x - strip.left()) / strip.width().max(1.0)).clamp(0.0, 1.0);
+            let envelope = smooth01(horizontal / 0.18).min(smooth01((1.0 - horizontal) / 0.18));
+            let vertical = ((pos.y - strip.top()) / 3.0).clamp(0.0, 1.0);
+            with_alpha(Color32::WHITE, 24.0 * envelope * (1.0 - vertical))
+        }));
+    }
+    if rect.height() > radius * 2.0 + 8.0 {
+        let strip = Rect::from_min_max(
+            pos2(rect.left(), rect.top() + radius),
+            pos2(rect.left() + 3.0, rect.bottom() - radius),
+        );
+        meshes.push(grid_mesh(strip, 1, 24, |pos| {
+            let vertical = ((pos.y - strip.top()) / strip.height().max(1.0)).clamp(0.0, 1.0);
+            let envelope = smooth01(vertical / 0.18).min(smooth01((1.0 - vertical) / 0.18));
+            let horizontal = ((pos.x - strip.left()) / 3.0).clamp(0.0, 1.0);
+            with_alpha(Color32::WHITE, 24.0 * envelope * (1.0 - horizontal))
+        }));
+    }
+    meshes
+}
+
 fn card_surface_shape(
     rect: Rect,
     accent: Color32,
     status: Option<Color32>,
     effects: bool,
     time: f32,
+    grain: Option<TextureId>,
 ) -> egui::Shape {
     let mut top = lerp_color(CARD, Color32::WHITE, 0.045);
     let mut bottom = lerp_color(CARD, Color32::BLACK, 0.06);
@@ -364,6 +452,24 @@ fn card_surface_shape(
             StrokeKind::Inside,
         )),
     ];
+    if effects && rect.width() > 44.0 && rect.height() > 24.0 {
+        shapes.push(egui::Shape::Mesh(std::sync::Arc::new(corner_spot_mesh(
+            rect,
+            10.0,
+            status.unwrap_or(accent),
+            time,
+        ))));
+        for mesh in inner_bevel_meshes(rect, 10.0) {
+            shapes.push(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+        }
+        if let Some(texture_id) = grain {
+            shapes.push(egui::Shape::Mesh(std::sync::Arc::new(grain_mesh(
+                rect,
+                10.0,
+                texture_id,
+            ))));
+        }
+    }
     if rect.width() > 44.0 {
         shapes.push(egui::Shape::Mesh(std::sync::Arc::new(top_edge_mesh(
             rect,
@@ -425,9 +531,14 @@ impl Card {
             } else {
                 0.0
             };
+            let grain = if self.effects {
+                Some(grain_texture(ui.ctx()).id())
+            } else {
+                None
+            };
             ui.painter().set(
                 background,
-                card_surface_shape(rect, self.accent, self.status, self.effects, time),
+                card_surface_shape(rect, self.accent, self.status, self.effects, time, grain),
             );
         }
         let response = prepared.end(ui);
@@ -514,6 +625,21 @@ pub fn paint_window_glow(ui: &Ui, rect: Rect, accent: Color32, effects: bool) {
         with_alpha(Color32::WHITE, 9.0 * falloff)
     });
     painter.add(egui::Shape::Mesh(std::sync::Arc::new(pattern)));
+    if effects {
+        let grain = grain_texture(ui.ctx());
+        painter.image(
+            grain.id(),
+            rect,
+            Rect::from_min_max(
+                pos2(0.0, 0.0),
+                pos2(
+                    rect.width() / GRAIN_SIZE as f32,
+                    rect.height() / GRAIN_SIZE as f32,
+                ),
+            ),
+            Color32::WHITE,
+        );
+    }
 }
 
 pub fn paint_cover_backdrop(ui: &Ui, rect: Rect, texture: &TextureHandle, effects: bool) {
@@ -567,7 +693,7 @@ fn parse_speed_value(text: &str) -> f32 {
 
 pub fn speed_wave(ui: &mut Ui, speed_text: &str, color: Color32, effects: bool) {
     let width = ui.available_width().max(10.0);
-    let (rect, _response) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+    let (rect, _response) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
     let mibps = parse_speed_value(speed_text);
     let level = if mibps > 0.0 {
         (mibps / 12.0).clamp(0.08, 1.0)
@@ -579,18 +705,27 @@ pub fn speed_wave(ui: &mut Ui, speed_text: &str, color: Color32, effects: bool) 
     } else {
         0.0
     };
-    let speed = 1.5 + level * 7.0;
-    let peak = 60.0 + 110.0 * level;
-    let mesh = grid_mesh(rect, 72, 6, |pos| {
-        let fx = (pos.x - rect.left()) / rect.width().max(1.0);
-        let fy = (pos.y - rect.top()) / rect.height().max(1.0);
-        let edge = smooth01(fx / 0.10).min(smooth01((1.0 - fx) / 0.10));
-        let wave = ((fx * 22.0 - time * speed).sin() * 0.5 + 0.5).powi(2);
-        let vertical = 0.25 + 0.75 * fy;
-        with_alpha(color, peak * wave * edge * vertical)
-    });
-    ui.painter()
-        .add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+    let count = ((rect.width() / 26.0).round() as usize).clamp(36, 44);
+    let capsule_w = 4.0f32;
+    let span = (rect.width() - capsule_w).max(1.0);
+    let pulse_speed = 2.2 + level * 5.0;
+    let height_scale = 0.35 + 0.65 * level;
+    let painter = ui.painter();
+    for i in 0..count {
+        let t = if count > 1 {
+            i as f32 / (count - 1) as f32
+        } else {
+            0.5
+        };
+        let envelope = 0.30 + 0.70 * (std::f32::consts::PI * t).sin().powf(0.8);
+        let wave = ((time * pulse_speed - t * 12.566).sin() * 0.5 + 0.5).powf(1.5);
+        let height = (rect.height() * envelope * (0.30 + 0.70 * wave) * height_scale).clamp(3.0, rect.height());
+        let x = rect.left() + t * span;
+        let y = rect.center().y - height * 0.5;
+        let capsule = Rect::from_min_size(pos2(x, y), vec2(capsule_w, height));
+        let alpha = (90.0 + 140.0 * wave * (0.4 + 0.6 * level)).min(235.0);
+        painter.rect_filled(capsule, CornerRadius::same(2), with_alpha(color, alpha));
+    }
 }
 
 fn diagonal_glint_mesh(

@@ -1,5 +1,8 @@
 use egui::style::WidgetVisuals;
-use egui::{Color32, Context, CornerRadius, Frame, Margin, Stroke, Theme, Visuals};
+use egui::{
+    Color32, ColorImage, Context, CornerRadius, Frame, Id, Margin, Stroke, TextureHandle,
+    TextureOptions, Theme, Visuals,
+};
 
 pub const BG: Color32 = Color32::from_rgba_unmultiplied_const(16, 16, 20, 215);
 pub const PANEL: Color32 = Color32::from_rgba_unmultiplied_const(18, 18, 23, 205);
@@ -17,6 +20,34 @@ pub const DOT_BAD: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x5E, 0xB8, 0x78);
 pub const DANGER: Color32 = Color32::from_rgb(0xE8, 0x62, 0x5C);
 pub const WARNING: Color32 = Color32::from_rgb(0xE8, 0xB0, 0x5C);
+
+pub const GRAIN_SIZE: usize = 128;
+
+fn grain_image() -> ColorImage {
+    let mut state: u32 = 0x9E37_79B9;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let mut pixels: Vec<Color32> = Vec::with_capacity(GRAIN_SIZE * GRAIN_SIZE);
+    for _ in 0..GRAIN_SIZE * GRAIN_SIZE {
+        let gray = (next() >> 24) as u8;
+        let alpha = 8 + (next() % 4) as u8;
+        pixels.push(Color32::from_rgba_unmultiplied(gray, gray, gray, alpha));
+    }
+    ColorImage::new([GRAIN_SIZE, GRAIN_SIZE], pixels)
+}
+
+pub fn grain_texture(ctx: &Context) -> TextureHandle {
+    ctx.load_texture_cached(
+        "grain",
+        Id::unique("grain-texture"),
+        grain_image(),
+        TextureOptions::NEAREST_REPEAT,
+    )
+}
 
 pub fn card_frame() -> Frame {
     Frame::new()
@@ -309,6 +340,7 @@ pub fn apply_fonts(ctx: &Context) {
 
 pub fn apply(ctx: &Context) {
     apply_fonts(ctx);
+    let _grain = grain_texture(ctx);
     let mut v = Visuals::dark();
     v.dark_mode = true;
     v.override_text_color = Some(TEXT);
