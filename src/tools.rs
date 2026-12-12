@@ -226,6 +226,109 @@ pub fn spawn_ffmpeg_update(rt: &tokio::runtime::Runtime, tx: Sender<WorkerEvent>
     });
 }
 
+fn ffmpeg_build_date(line: &str) -> Option<String> {
+    let token = line.split_whitespace().nth(2)?;
+    let last = token.rsplit('-').next()?;
+    if last.len() == 8 && last.chars().all(|c| c.is_ascii_digit()) {
+        Some(last.to_string())
+    } else {
+        None
+    }
+}
+
+fn ffmpeg_date_from_url(url: &str) -> Option<String> {
+    let start = url.find("autobuild-")? + "autobuild-".len();
+    let rest = &url[start..];
+    let mut parts = rest.split('-');
+    let year = parts.next()?;
+    let month = parts.next()?;
+    let day = parts.next()?;
+    let valid = [year, month, day]
+        .iter()
+        .all(|part| part.chars().all(|c| c.is_ascii_digit()));
+    if year.len() == 4 && month.len() == 2 && day.len() == 2 && valid {
+        Some(format!("{year}{month}{day}"))
+    } else {
+        None
+    }
+}
+
+async fn check_yt_update_available() -> Option<bool> {
+    let program = find_program("yt-dlp");
+    let output = tokio::process::Command::new(&program)
+        .arg("--version")
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let installed = stdout.lines().next()?.split_whitespace().next()?.to_string();
+    let client = reqwest::Client::builder().user_agent("bydlo").build().ok()?;
+    let response = client
+        .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let body = response.text().await.ok()?;
+    let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let latest = value
+        .get("tag_name")?
+        .as_str()?
+        .trim()
+        .trim_start_matches('v')
+        .to_string();
+    if latest.is_empty() {
+        return None;
+    }
+    Some(installed != latest)
+}
+
+async fn check_ffmpeg_update_available() -> Option<bool> {
+    let program = find_program("ffmpeg");
+    let output = tokio::process::Command::new(&program)
+        .arg("-version")
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let installed_date = ffmpeg_build_date(stdout.lines().next()?)?;
+    let client = reqwest::Client::builder().user_agent("bydlo").build().ok()?;
+    let response = client
+        .head(FFMPEG_URL)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let latest_date = ffmpeg_date_from_url(response.url().as_str())?;
+    Some(installed_date != latest_date)
+}
+
+pub fn spawn_latest_version_checks(
+    rt: &tokio::runtime::Runtime,
+    tx: Sender<WorkerEvent>,
+    ctx: egui::Context,
+) {
+    rt.spawn(async move {
+        let yt_available = check_yt_update_available().await;
+        send_event(&tx, &ctx, WorkerEvent::YtUpdateAvailable(yt_available)).await;
+        let ffmpeg_available = check_ffmpeg_update_available().await;
+        send_event(
+            &tx,
+            &ctx,
+            WorkerEvent::FfmpegUpdateAvailable(ffmpeg_available),
+        )
+        .await;
+    });
+}
+
 pub fn open_folder(path: &Path) {
     #[cfg(windows)]
     {
@@ -280,5 +383,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("ffplay.exe")).unwrap(), "ffplay");
         assert!(!dir.join("readme.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ffmpeg_build_dates() {
+        assert_eq!(
+            ffmpeg_build_date("ffmpeg version n9.1-34-g0cad0744d7-20261211 Copyright"),
+            Some("20261211".to_string())
+        );
+        assert_eq!(
+            ffmpeg_build_date("ffmpeg version 7.1.1-full_build-www.gyan.dev Copyright"),
+            None
+        );
+        assert_eq!(
+            ffmpeg_date_from_url("https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-11-12-34/ffmpeg-master-latest-win64-gpl.zip"),
+            Some("20261211".to_string())
+        );
     }
 }

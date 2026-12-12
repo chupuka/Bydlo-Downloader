@@ -18,8 +18,8 @@ use crate::theme::{
 use crate::widgets::{
     animated_accent, animated_button, animated_button_width, animated_button_with_rect,
     animated_color, card, card_with_status, cover_image, paint_window_glow, pill, placeholder_line,
-    progress_bar, segmented_control, shimmer_placeholder, short_text, static_placeholder,
-    status_dot,
+    progress_bar, proxy_checkbox, segmented_control, shimmer_placeholder, short_path, short_text,
+    static_placeholder, status_dot,
 };
 use crate::{theme, tools, worker};
 
@@ -34,6 +34,7 @@ enum WindowKind {
 enum TaskAction {
     Cancel(u64),
     Remove(u64),
+    Retry(u64),
     OpenFolder(PathBuf),
 }
 
@@ -45,6 +46,8 @@ pub struct BydloApp {
     ffmpeg_version: String,
     update_yt_busy: bool,
     update_ffmpeg_busy: bool,
+    yt_update_available: Option<bool>,
+    ffmpeg_update_available: Option<bool>,
     url: String,
     preset: Preset,
     proxy_enabled: bool,
@@ -205,6 +208,8 @@ impl BydloApp {
             ffmpeg_version: "ffmpeg проверка…".to_string(),
             update_yt_busy: false,
             update_ffmpeg_busy: false,
+            yt_update_available: None,
+            ffmpeg_update_available: None,
             url,
             preset: Preset::BestMp4,
             proxy_enabled: false,
@@ -239,6 +244,7 @@ impl BydloApp {
             app.push_log("Ссылка из буфера обмена автоматически подставлена в поле URL.".to_string());
         }
         worker::spawn_version_checks(&app.runtime, tx, cc.egui_ctx.clone());
+        tools::spawn_latest_version_checks(&app.runtime, app.tx.clone(), cc.egui_ctx.clone());
         app
     }
 
@@ -317,11 +323,25 @@ impl BydloApp {
                     self.ffmpeg_found = Some(version.is_some());
                     self.ffmpeg_version = version.unwrap_or_else(|| "ffmpeg нет в PATH".to_string());
                 }
+                WorkerEvent::YtUpdateAvailable(available) => {
+                    self.yt_update_available = available;
+                }
+                WorkerEvent::FfmpegUpdateAvailable(available) => {
+                    self.ffmpeg_update_available = available;
+                }
                 WorkerEvent::YtUpdating(busy) => {
+                    let finished = self.update_yt_busy && !busy;
                     self.update_yt_busy = busy;
+                    if finished {
+                        tools::spawn_latest_version_checks(&self.runtime, self.tx.clone(), ctx.clone());
+                    }
                 }
                 WorkerEvent::FfmpegUpdating(busy) => {
+                    let finished = self.update_ffmpeg_busy && !busy;
                     self.update_ffmpeg_busy = busy;
+                    if finished {
+                        tools::spawn_latest_version_checks(&self.runtime, self.tx.clone(), ctx.clone());
+                    }
                 }
                 WorkerEvent::Log(line) => {
                     self.push_log(line);
@@ -620,6 +640,8 @@ impl BydloApp {
             dest_dir: self.dest_dir.clone(),
         };
         let mut task = DownloadTask::new(id, url.clone(), self.preset, self.dest_dir.clone());
+        task.proxy = spec.proxy.clone();
+        task.cookies = self.cookies.clone();
         if self.media_url == url {
             if let Some(info) = &self.media_info {
                 task.channel = info.channel.clone();
@@ -652,6 +674,46 @@ impl BydloApp {
     fn remove_task(&mut self, id: u64) {
         self.handles.remove(&id);
         self.tasks.retain(|t| t.id != id);
+    }
+
+    fn retry_task(&mut self, id: u64, ctx: &egui::Context) {
+        let Some(old) = self.tasks.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let url = old.url.clone();
+        let preset = old.preset;
+        let proxy = old.proxy.clone();
+        let cookies = old.cookies.clone();
+        let dest_dir = old.dest_dir.clone();
+        let channel = old.channel.clone();
+        let duration_secs = old.duration_secs;
+        let texture = old.texture.clone();
+        let accent = old.accent;
+        if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+            self.status_line = format!("Не удалось создать папку сохранения: {e}");
+            return;
+        }
+        let new_id = self.next_id;
+        self.next_id += 1;
+        let spec = DownloadSpec {
+            id: new_id,
+            url: url.clone(),
+            preset,
+            proxy: proxy.clone(),
+            cookies: cookies.clone(),
+            dest_dir: dest_dir.clone(),
+        };
+        let mut task = DownloadTask::new(new_id, url.clone(), preset, dest_dir);
+        task.proxy = proxy;
+        task.cookies = cookies;
+        task.channel = channel;
+        task.duration_secs = duration_secs;
+        task.texture = texture;
+        task.accent = accent;
+        self.tasks.push(task);
+        let handle = worker::spawn_download(&self.runtime, self.tx.clone(), ctx.clone(), spec);
+        self.handles.insert(new_id, handle);
+        self.push_log(format!("Повторная загрузка #{new_id} (из #{id}): {url}"));
     }
 
     fn window_button(ui: &mut Ui, kind: WindowKind) -> egui::Response {
@@ -740,6 +802,8 @@ impl BydloApp {
     fn ui_titlebar(&mut self, ui: &mut Ui) {
         let yt_busy = self.update_yt_busy;
         let ff_busy = self.update_ffmpeg_busy;
+        let yt_up_to_date = self.yt_update_available == Some(false);
+        let ff_up_to_date = self.ffmpeg_update_available == Some(false);
         let yt_label = self.yt_version.clone();
         let ff_label = self.ffmpeg_version.clone();
         let mut button_rects: Vec<Rect> = Vec::new();
@@ -813,9 +877,15 @@ impl BydloApp {
                     pill(ui, &ff_label, Some(ff_dot));
                     let (clicked, rect) = animated_button_with_rect(
                         ui,
-                        if yt_busy { "Обновление…" } else { "Обновить yt-dlp" },
+                        if yt_busy {
+                            "Обновление…"
+                        } else if yt_up_to_date {
+                            "yt-dlp актуален"
+                        } else {
+                            "Обновить yt-dlp"
+                        },
                         false,
-                        !yt_busy,
+                        !yt_busy && !yt_up_to_date,
                     );
                     button_rects.push(rect);
                     if clicked {
@@ -823,9 +893,15 @@ impl BydloApp {
                     }
                     let (clicked, rect) = animated_button_with_rect(
                         ui,
-                        if ff_busy { "Обновление…" } else { "Обновить FFmpeg" },
+                        if ff_busy {
+                            "Обновление…"
+                        } else if ff_up_to_date {
+                            "FFmpeg актуальна"
+                        } else {
+                            "Обновить FFmpeg"
+                        },
                         false,
-                        !ff_busy,
+                        !ff_busy && !ff_up_to_date,
                     );
                     button_rects.push(rect);
                     if clicked {
@@ -834,10 +910,10 @@ impl BydloApp {
                 });
             });
         self.handle_titlebar_drag(ui, panel_inner.response.rect, &button_rects);
-        if want_yt_update {
+        if want_yt_update && self.yt_update_available != Some(false) {
             worker::spawn_ytdlp_update(&self.runtime, self.tx.clone(), ui.ctx().clone());
         }
-        if want_ffmpeg_update {
+        if want_ffmpeg_update && self.ffmpeg_update_available != Some(false) {
             tools::spawn_ffmpeg_update(&self.runtime, self.tx.clone(), ui.ctx().clone());
         }
         if want_minimize {
@@ -876,6 +952,9 @@ impl BydloApp {
                         .hint_text("https://www.youtube.com/watch?v=...")
                         .desired_width(field_w),
                 );
+                if edit.has_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
                 if edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
                 }
@@ -902,15 +981,17 @@ impl BydloApp {
             ui.horizontal(|ui| {
                 ui.label("Папка:");
                 ui.label(
-                    RichText::new(short_text(&self.dest_dir.display().to_string(), 44))
+                    RichText::new(short_path(&self.dest_dir.display().to_string(), 44))
                         .color(WEAK_TEXT),
                 );
+                ui.add_space(10.0);
                 if animated_button(ui, "Выбрать…", false, true) {
                     self.choose_folder();
                 }
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.proxy_enabled, "Прокси");
+                proxy_checkbox(ui, &mut self.proxy_enabled);
+                ui.label("Прокси");
                 let edit = TextEdit::singleline(&mut self.proxy)
                     .hint_text("socks5://127.0.0.1:2080")
                     .desired_width(240.0);
@@ -1033,7 +1114,9 @@ impl BydloApp {
 
     fn ui_queue(&mut self, ui: &mut Ui) {
         let active = self.tasks.iter().filter(|t| !t.status.is_terminal()).count();
+        let has_terminal = self.tasks.iter().any(|t| t.status.is_terminal());
         let mut toggle_logs = false;
+        let mut clear_completed = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Очередь загрузок").strong().size(15.0));
             ui.label(RichText::new(format!("активных: {active}")).size(12.0).color(WEAK_TEXT));
@@ -1042,9 +1125,28 @@ impl BydloApp {
             if animated_button(ui, label, false, true) {
                 toggle_logs = true;
             }
+            if has_terminal && animated_button(ui, "Очистить завершённые", false, true) {
+                clear_completed = true;
+            }
         });
         if toggle_logs {
             self.logs_open = !self.logs_open;
+        }
+        if clear_completed {
+            let mut removed_ids: Vec<u64> = Vec::new();
+            self.tasks.retain(|t| {
+                if t.status.is_terminal() {
+                    removed_ids.push(t.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for removed_id in &removed_ids {
+                self.task_entrance_seen.remove(removed_id);
+            }
+            let remaining_ids: HashSet<u64> = self.tasks.iter().map(|t| t.id).collect();
+            self.handles.retain(|id, _| remaining_ids.contains(id));
         }
         ui.add_space(8.0);
         if self.tasks.is_empty() {
@@ -1190,9 +1292,14 @@ impl BydloApp {
                     TaskStatus::Failed => {
                         ui.add_space(2.0);
                         ui.label(RichText::new(&task.error).size(12.5).color(DANGER));
-                        if animated_button(ui, "Убрать", false, true) {
-                            action = Some(TaskAction::Remove(task.id));
-                        }
+                        ui.horizontal(|ui| {
+                            if animated_button(ui, "Повторить", false, true) {
+                                action = Some(TaskAction::Retry(task.id));
+                            }
+                            if animated_button(ui, "Убрать", false, true) {
+                                action = Some(TaskAction::Remove(task.id));
+                            }
+                        });
                     }
                     TaskStatus::Cancelled => {
                         ui.add_space(2.0);
@@ -1202,6 +1309,9 @@ impl BydloApp {
                                     .size(12.5)
                                     .color(WEAK_TEXT),
                             );
+                            if animated_button(ui, "Повторить", false, true) {
+                                action = Some(TaskAction::Retry(task.id));
+                            }
                             if animated_button(ui, "Убрать", false, true) {
                                 action = Some(TaskAction::Remove(task.id));
                             }
@@ -1215,10 +1325,12 @@ impl BydloApp {
             }
             ui.add_space(10.0);
         }
+        let ctx = ui.ctx().clone();
         for item in actions {
             match item {
                 TaskAction::Cancel(id) => self.cancel_task(id),
                 TaskAction::Remove(id) => self.remove_task(id),
+                TaskAction::Retry(id) => self.retry_task(id, &ctx),
                 TaskAction::OpenFolder(path) => tools::open_folder(&path),
             }
         }

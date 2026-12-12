@@ -23,7 +23,7 @@ impl Preset {
             Preset::BestMp4 => "Лучшее видео MP4",
             Preset::FullHd60 => "1080p60",
             Preset::AudioOnly => "Только аудио (макс. качество)",
-            Preset::Original => "Оригинал без перекодирования",
+            Preset::Original => "Без перекодировки",
         }
     }
 
@@ -102,11 +102,15 @@ impl TaskStatus {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct DownloadTask {
     pub id: u64,
     pub url: String,
     pub title: String,
     pub preset_label: &'static str,
+    pub preset: Preset,
+    pub proxy: Option<String>,
+    pub cookies: CookiesSource,
     pub dest_dir: PathBuf,
     pub status: TaskStatus,
     pub stage: String,
@@ -129,6 +133,9 @@ impl DownloadTask {
             url: url.clone(),
             title: url,
             preset_label: preset.label(),
+            preset,
+            proxy: None,
+            cookies: CookiesSource::None,
             dest_dir,
             status: TaskStatus::Running,
             stage: "Скачивание".to_string(),
@@ -160,6 +167,8 @@ pub struct DownloadSpec {
 pub enum WorkerEvent {
     YtVersion(Option<String>),
     FfmpegVersion(Option<String>),
+    YtUpdateAvailable(Option<bool>),
+    FfmpegUpdateAvailable(Option<bool>),
     YtUpdating(bool),
     FfmpegUpdating(bool),
     Log(String),

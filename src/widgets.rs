@@ -5,7 +5,7 @@ use egui::{
 };
 
 use crate::theme::{
-    BORDER, BORDER_STRONG, CARD, CARD_ALT, TEXT, WEAK_TEXT, accent_dark, card_frame,
+    BORDER, BORDER_STRONG, CARD, CARD_ALT, TEXT, WEAK_TEXT, accent_dark, accent_light, card_frame,
     current_accent, lerp_color,
 };
 
@@ -437,6 +437,48 @@ pub fn placeholder_line(ui: &mut Ui, width: f32) {
         .rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(0x2C, 0x2C, 0x2C));
 }
 
+#[allow(dead_code)]
+pub fn proxy_checkbox(ui: &mut Ui, checked: &mut bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+    }
+    let value = *checked;
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, value, "Прокси"));
+    let t = ui.ctx().animate_bool(response.id, response.hovered());
+    let accent = current_accent(ui.ctx());
+    let (fill, stroke) = if value {
+        (
+            lerp_color(accent, Color32::WHITE, t * 0.12),
+            Stroke::new(
+                1.0,
+                lerp_color(accent_light(accent), Color32::WHITE, t * 0.25),
+            ),
+        )
+    } else {
+        (
+            lerp_color(Color32::from_rgb(0x1A, 0x1A, 0x1A), CARD_ALT, t),
+            Stroke::new(1.5, with_alpha(Color32::WHITE, 64.0 + 46.0 * t)),
+        )
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(5), fill);
+    painter.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+    if value {
+        let check_stroke = Stroke::new(2.0, Color32::WHITE);
+        let elbow = pos2(rect.left() + 8.0, rect.bottom() - 5.0);
+        painter.line_segment(
+            [pos2(rect.left() + 4.0, rect.center().y + 0.5), elbow],
+            check_stroke,
+        );
+        painter.line_segment(
+            [elbow, pos2(rect.right() - 4.0, rect.top() + 5.0)],
+            check_stroke,
+        );
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 pub fn segmented_control(ui: &mut Ui, id: Id, labels: &[&str], selected: usize) -> Option<usize> {
     if labels.is_empty() {
         return None;
@@ -445,20 +487,32 @@ pub fn segmented_control(ui: &mut Ui, id: Id, labels: &[&str], selected: usize) 
     let selected = selected.min(count - 1);
     let spacing_x = ui.spacing().item_spacing.x;
     let available = ui.available_width().max(120.0);
-    let segment_w = ((available - spacing_x * (count - 1) as f32).max(0.0)) / count as f32;
+    let avail_for_segments = (available - spacing_x * (count - 1) as f32).max(0.0);
     let height = 30.0;
     let font = FontId::proportional(12.5);
-    let inner_w = (segment_w - 32.0).max(12.0);
     let text_width = |ui: &Ui, text: &str| {
         ui.painter()
             .layout_no_wrap(text.to_string(), font.clone(), TEXT)
             .size()
             .x
     };
+    let full_widths: Vec<f32> = labels.iter().map(|label| text_width(ui, label)).collect();
+    let total_text: f32 = full_widths.iter().sum();
+    const SEGMENT_PADDING: f32 = 28.0;
+    const SEGMENT_PADDING_MIN: f32 = 16.0;
+    let padding =
+        ((avail_for_segments - total_text) / count as f32).clamp(SEGMENT_PADDING_MIN, SEGMENT_PADDING);
+    let desired: Vec<f32> = full_widths.iter().map(|width| width + padding).collect();
+    let total_desired: f32 = desired.iter().sum();
+    let segment_widths: Vec<f32> = desired
+        .iter()
+        .map(|desired_i| avail_for_segments * desired_i / total_desired)
+        .collect();
     let mut displays: Vec<String> = Vec::with_capacity(count);
-    for label in labels {
+    for (i, label) in labels.iter().enumerate() {
+        let inner_w = (segment_widths[i] - padding).max(12.0);
         let mut display = (*label).to_string();
-        if text_width(ui, &display) > inner_w {
+        if full_widths[i] > inner_w {
             display.pop();
             while display.chars().count() > 1 && text_width(ui, &format!("{display}…")) > inner_w {
                 display.pop();
@@ -479,7 +533,7 @@ pub fn segmented_control(ui: &mut Ui, id: Id, labels: &[&str], selected: usize) 
         let button = Button::new(RichText::new(display).color(color).size(12.5))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
-            .min_size(vec2(segment_w, height));
+            .min_size(vec2(segment_widths[i], height));
         let response = ui.add(button);
         response.widget_info(|| {
             WidgetInfo::selected(Role::Button, true, i == selected, *label)
@@ -629,4 +683,30 @@ pub fn short_text(text: &str, max_chars: usize) -> String {
         let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{prefix}…")
     }
+}
+
+#[allow(dead_code)]
+pub fn short_path(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars {
+        return path.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut start = chars.len() - (max_chars - 1);
+    let is_separator = |c: char| c == '\\' || c == '/';
+    if start > 0 && !is_separator(chars[start - 1]) {
+        if let Some(relative) = chars[start..].iter().position(|&c| is_separator(c)) {
+            let after = start + relative + 1;
+            if after < chars.len() {
+                start = after;
+            }
+        }
+    }
+    let suffix: String = chars[start..].iter().collect();
+    format!("…{suffix}")
 }

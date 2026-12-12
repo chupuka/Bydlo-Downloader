@@ -41,8 +41,8 @@ pub async fn yt_version() -> Option<String> {
 pub fn short_ffmpeg_version(line: &str) -> Option<String> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() >= 3 && tokens[0] == "ffmpeg" && tokens[1] == "version" {
-        let short = tokens[2].split('-').next().unwrap_or(tokens[2]);
-        Some(format!("ffmpeg {short}"))
+        let version = tokens[2].split('-').next().unwrap_or(tokens[2]);
+        Some(format!("ffmpeg {version}"))
     } else {
         Some(line.chars().take(48).collect())
     }
