@@ -7,7 +7,8 @@ use egui::{
 };
 
 use crate::theme::{
-    BORDER, BORDER_STRONG, CARD, CARD_ALT, GRAIN_SIZE, TEXT, WEAK_TEXT, accent_dark, accent_light,
+    BORDER, BORDER_STRONG, CARD, CARD_ALT, GRAIN_SIZE, SUCCESS, TEXT, WEAK_TEXT, accent_dark,
+    accent_light,
     card_frame, current_accent, grain_texture, lerp_color,
 };
 
@@ -62,6 +63,73 @@ pub fn animated_button_with_rect(ui: &mut Ui, text: &str, accent: bool, enabled:
         response.on_hover_cursor(CursorIcon::PointingHand);
     }
     (enabled && clicked, rect)
+}
+
+pub fn tool_update_button(ui: &mut Ui, text: &str, tooltip: Option<&str>, progress: Option<f32>, unpacking: bool, enabled: bool, success: bool) -> (bool, egui::Rect, egui::Response) {
+    let font = FontId::proportional(13.5);
+    let display = if unpacking {
+        "Распаковка...".to_string()
+    } else if let Some(frac) = progress {
+        format!("Загрузка {}%", (frac.clamp(0.0, 1.0) * 100.0).round() as i64)
+    } else {
+        text.to_string()
+    };
+    let mut width = animated_button_width(ui, text);
+    width = width.max(animated_button_width(ui, "Загрузка 100%"));
+    width = width.max(animated_button_width(ui, "Распаковка..."));
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let hovered = enabled && response.hovered();
+    let t = ui.ctx().animate_bool(response.id, hovered);
+    let accent = current_accent(ui.ctx());
+    let base = if success {
+        lerp_color(SUCCESS, Color32::BLACK, 0.45)
+    } else {
+        lerp_color(CARD_ALT, Color32::from_rgb(0x30, 0x30, 0x30), t)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), base);
+    let fraction = if unpacking {
+        let time = ui.ctx().input(|i| i.time as f32);
+        Some(0.62 + 0.18 * (time * 2.4).sin())
+    } else {
+        progress.map(|value| value.clamp(0.0, 1.0))
+    };
+    if let Some(frac) = fraction.filter(|value| *value > 0.001) {
+        let fill_rect = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
+        let clipped = painter.with_clip_rect(rect);
+        let top = lerp_color(accent, Color32::WHITE, 0.18);
+        let bottom = lerp_color(accent, Color32::BLACK, 0.08);
+        clipped.add(egui::Shape::Mesh(std::sync::Arc::new(rounded_rect_mesh(
+            fill_rect,
+            8.0,
+            top,
+            bottom,
+        ))));
+    }
+    let border = lerp_color(BORDER, BORDER_STRONG, t);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let fg = if success || fraction.is_some() {
+        Color32::WHITE
+    } else if enabled {
+        TEXT
+    } else {
+        WEAK_TEXT.gamma_multiply(0.6)
+    };
+    painter.text(rect.center(), Align2::CENTER_CENTER, display, font, fg);
+    let mut response = response;
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    if let Some(tip) = tooltip {
+        response = response.on_hover_text(tip);
+    }
+    let clicked = enabled && response.clicked();
+    (clicked, rect, response)
 }
 
 pub fn animated_color(ctx: &egui::Context, base: Id, target: Color32, duration: f32) -> Color32 {

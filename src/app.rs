@@ -10,7 +10,10 @@ use egui::{
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
-use crate::models::{CookiesSource, DownloadSpec, DownloadTask, MediaInfo, Preset, TaskStatus, WorkerEvent};
+use crate::models::{
+    AppConfig, CookiesSource, DownloadSpec, DownloadTask, MediaInfo, Preset, TaskStatus, ToolKind,
+    ToolUpdateState, WorkerEvent,
+};
 use crate::theme::{
     ACCENT, BG, BORDER, DANGER, DOT_BAD, DOT_OK, PANEL, SECONDARY_ACCENT, SUCCESS, WARNING,
     WEAK_TEXT, lerp_color,
@@ -18,6 +21,7 @@ use crate::theme::{
 use crate::widgets::{
     ProgressBar, animated_accent, animated_button, animated_button_width, animated_button_with_rect, app_logo,
     LiquidBackground, animated_color, card, card_with_status, cover_image, paint_cover_backdrop,
+    tool_update_button,
     pill, placeholder_line, progress_bar, proxy_checkbox, segmented_control, shimmer_placeholder,
     short_path, short_text, speed_wave, static_placeholder, status_dot,
 };
@@ -48,8 +52,19 @@ pub struct BydloApp {
     ffmpeg_version: String,
     update_yt_busy: bool,
     update_ffmpeg_busy: bool,
-    yt_update_available: Option<bool>,
-    ffmpeg_update_available: Option<bool>,
+    yt_update_state: ToolUpdateState,
+    ffmpeg_update_state: ToolUpdateState,
+    yt_progress: Option<f32>,
+    ffmpeg_progress: Option<f32>,
+    yt_unpacking: bool,
+    ffmpeg_unpacking: bool,
+    yt_success_at: Option<Instant>,
+    ffmpeg_success_at: Option<Instant>,
+    yt_was_missing: bool,
+    ffmpeg_was_missing: bool,
+    config_key: String,
+    was_focused: bool,
+    last_clipboard_url: String,
     url: String,
     preset: Preset,
     proxy_enabled: bool,
@@ -84,6 +99,25 @@ pub struct BydloApp {
     media_thumbnail_since: Option<Instant>,
     task_entrance_seen: HashSet<u64>,
     effects_enabled: bool,
+}
+
+fn config_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("Bydlo").join("config.json");
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile)
+            .join("AppData")
+            .join("Roaming")
+            .join("Bydlo")
+            .join("config.json");
+    }
+    PathBuf::from("config.json")
+}
+
+fn load_config() -> Option<AppConfig> {
+    let text = std::fs::read_to_string(config_path()).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 fn default_download_dir() -> PathBuf {
@@ -276,8 +310,19 @@ impl BydloApp {
             ffmpeg_version: "ffmpeg проверка…".to_string(),
             update_yt_busy: false,
             update_ffmpeg_busy: false,
-            yt_update_available: None,
-            ffmpeg_update_available: None,
+            yt_update_state: ToolUpdateState::Unknown,
+            ffmpeg_update_state: ToolUpdateState::Unknown,
+            yt_progress: None,
+            ffmpeg_progress: None,
+            yt_unpacking: false,
+            ffmpeg_unpacking: false,
+            yt_success_at: None,
+            ffmpeg_success_at: None,
+            yt_was_missing: false,
+            ffmpeg_was_missing: false,
+            config_key: String::new(),
+            was_focused: false,
+            last_clipboard_url: String::new(),
             url,
             preset: Preset::BestMp4,
             proxy_enabled: false,
@@ -313,12 +358,89 @@ impl BydloApp {
             task_entrance_seen: HashSet::new(),
             effects_enabled: true,
         };
+        app.last_clipboard_url = app.url.clone();
+        if let Some(config) = load_config() {
+            if !config.dest_dir.trim().is_empty() {
+                app.dest_dir = PathBuf::from(config.dest_dir);
+            }
+            if let Some(preset) = Preset::from_name(&config.preset) {
+                app.preset = preset;
+            }
+            app.proxy_enabled = config.proxy_enabled;
+            app.proxy = config.proxy;
+            app.effects_enabled = config.effects_enabled;
+            app.cookies = CookiesSource::from_mode(
+                &config.cookies_mode,
+                config.cookies_path.map(PathBuf::from),
+            );
+        }
+        app.config_key = app.config_key_value();
         if !app.url.is_empty() {
             app.push_log("Ссылка из буфера обмена автоматически подставлена в поле URL.".to_string());
         }
         worker::spawn_version_checks(&app.runtime, tx, cc.egui_ctx.clone());
         tools::spawn_latest_version_checks(&app.runtime, app.tx.clone(), cc.egui_ctx.clone());
         app
+    }
+
+    fn config_key_value(&self) -> String {
+        let cookies_path = self
+            .cookies
+            .path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            self.dest_dir.display(),
+            self.preset.name(),
+            self.proxy_enabled,
+            self.proxy,
+            self.cookies.mode(),
+            cookies_path,
+            self.effects_enabled
+        )
+    }
+
+    fn save_config(&self) {
+        let config = AppConfig {
+            dest_dir: self.dest_dir.display().to_string(),
+            preset: self.preset.name().to_string(),
+            proxy_enabled: self.proxy_enabled,
+            proxy: self.proxy.clone(),
+            cookies_mode: self.cookies.mode().to_string(),
+            cookies_path: self.cookies.path().map(|path| path.display().to_string()),
+            effects_enabled: self.effects_enabled,
+        };
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&config) {
+            let _ = std::fs::write(&path, text);
+        }
+    }
+
+    fn check_focus_clipboard(&mut self, focused: bool) {
+        if !focused {
+            self.was_focused = false;
+            return;
+        }
+        if self.was_focused {
+            return;
+        }
+        self.was_focused = true;
+        let Some(text) = clipboard_url() else {
+            return;
+        };
+        let trimmed = text.trim();
+        if !is_valid_url(trimmed) {
+            return;
+        }
+        if trimmed == self.last_clipboard_url || trimmed == self.url.trim() {
+            return;
+        }
+        self.last_clipboard_url = trimmed.to_string();
+        self.url = trimmed.to_string();
     }
 
     fn push_log(&mut self, line: String) {
@@ -407,16 +529,38 @@ impl BydloApp {
                     self.ffmpeg_found = Some(version.is_some());
                     self.ffmpeg_version = version.unwrap_or_else(|| "ffmpeg нет в PATH".to_string());
                 }
-                WorkerEvent::YtUpdateAvailable(available) => {
-                    self.yt_update_available = available;
+                WorkerEvent::YtUpdateState(state) => {
+                    self.yt_update_state = state;
                 }
-                WorkerEvent::FfmpegUpdateAvailable(available) => {
-                    self.ffmpeg_update_available = available;
+                WorkerEvent::FfmpegUpdateState(state) => {
+                    self.ffmpeg_update_state = state;
                 }
+                WorkerEvent::ToolProgress {
+                    tool,
+                    percent,
+                    unpacking,
+                } => match tool {
+                    ToolKind::YtDlp => {
+                        self.yt_progress = percent;
+                        self.yt_unpacking = unpacking;
+                    }
+                    ToolKind::Ffmpeg => {
+                        self.ffmpeg_progress = percent;
+                        self.ffmpeg_unpacking = unpacking;
+                    }
+                },
                 WorkerEvent::YtUpdating(busy) => {
                     let finished = self.update_yt_busy && !busy;
                     self.update_yt_busy = busy;
                     if finished {
+                        if self.yt_found == Some(true) {
+                            self.yt_success_at = Some(Instant::now());
+                            if self.yt_update_state == ToolUpdateState::Unknown {
+                                self.yt_update_state = ToolUpdateState::UpToDate;
+                            }
+                        }
+                        self.yt_progress = None;
+                        self.yt_unpacking = false;
                         tools::spawn_latest_version_checks(&self.runtime, self.tx.clone(), ctx.clone());
                     }
                 }
@@ -424,6 +568,14 @@ impl BydloApp {
                     let finished = self.update_ffmpeg_busy && !busy;
                     self.update_ffmpeg_busy = busy;
                     if finished {
+                        if self.ffmpeg_found == Some(true) {
+                            self.ffmpeg_success_at = Some(Instant::now());
+                            if self.ffmpeg_update_state == ToolUpdateState::Unknown {
+                                self.ffmpeg_update_state = ToolUpdateState::UpToDate;
+                            }
+                        }
+                        self.ffmpeg_progress = None;
+                        self.ffmpeg_unpacking = false;
                         tools::spawn_latest_version_checks(&self.runtime, self.tx.clone(), ctx.clone());
                     }
                 }
@@ -891,8 +1043,6 @@ impl BydloApp {
     fn ui_titlebar(&mut self, ui: &mut Ui) {
         let yt_busy = self.update_yt_busy;
         let ff_busy = self.update_ffmpeg_busy;
-        let yt_up_to_date = self.yt_update_available == Some(false);
-        let ff_up_to_date = self.ffmpeg_update_available == Some(false);
         let yt_label = self.yt_version.clone();
         let ff_label = self.ffmpeg_version.clone();
         let mut button_rects: Vec<Rect> = Vec::new();
@@ -956,33 +1106,93 @@ impl BydloApp {
                     };
                     pill(ui, &format!("yt-dlp {yt_label}"), Some(yt_dot));
                     pill(ui, &ff_label, Some(ff_dot));
-                    let (clicked, rect) = animated_button_with_rect(
-                        ui,
-                        if yt_busy {
-                            "Обновление…"
-                        } else if yt_up_to_date {
-                            "yt-dlp актуален"
+                    let yt_success = self
+                        .yt_success_at
+                        .map(|at| at.elapsed() < Duration::from_secs(5))
+                        .unwrap_or(false);
+                    let yt_text = if yt_success {
+                        if self.yt_was_missing {
+                            "✓ Установлено".to_string()
                         } else {
-                            "Обновить yt-dlp"
-                        },
-                        false,
-                        !yt_busy && !yt_up_to_date,
+                            format!("✓ Обновлено ({})", yt_label)
+                        }
+                    } else if yt_busy {
+                        "Обновление…".to_string()
+                    } else if self.yt_found == Some(false) {
+                        "Скачать yt-dlp".to_string()
+                    } else if let ToolUpdateState::Outdated(info) = &self.yt_update_state {
+                        match info.lag_days {
+                            Some(days) if days > 0 => format!("Обновить yt-dlp (+{days} дн.)"),
+                            _ => "Обновить yt-dlp".to_string(),
+                        }
+                    } else if self.yt_update_state == ToolUpdateState::UpToDate {
+                        "yt-dlp актуален".to_string()
+                    } else {
+                        "Обновить yt-dlp".to_string()
+                    };
+                    let yt_tooltip = match &self.yt_update_state {
+                        ToolUpdateState::Outdated(info) => {
+                            Some(format!("Последняя версия yt-dlp: {}", info.latest))
+                        }
+                        _ => None,
+                    };
+                    let yt_enabled = !yt_busy
+                        && !yt_success
+                        && self.yt_update_state != ToolUpdateState::UpToDate;
+                    let (clicked, rect, _response) = tool_update_button(
+                        ui,
+                        &yt_text,
+                        yt_tooltip.as_deref(),
+                        self.yt_progress,
+                        self.yt_unpacking,
+                        yt_enabled,
+                        yt_success,
                     );
                     button_rects.push(rect);
                     if clicked {
                         want_yt_update = true;
                     }
-                    let (clicked, rect) = animated_button_with_rect(
-                        ui,
-                        if ff_busy {
-                            "Обновление…"
-                        } else if ff_up_to_date {
-                            "FFmpeg актуальна"
+                    let ff_success = self
+                        .ffmpeg_success_at
+                        .map(|at| at.elapsed() < Duration::from_secs(5))
+                        .unwrap_or(false);
+                    let ff_text = if ff_success {
+                        if self.ffmpeg_was_missing {
+                            "✓ Установлено".to_string()
                         } else {
-                            "Обновить FFmpeg"
-                        },
-                        false,
-                        !ff_busy && !ff_up_to_date,
+                            format!("✓ Обновлено ({})", ff_label)
+                        }
+                    } else if ff_busy {
+                        "Обновление…".to_string()
+                    } else if self.ffmpeg_found == Some(false) {
+                        "Скачать FFmpeg".to_string()
+                    } else if let ToolUpdateState::Outdated(info) = &self.ffmpeg_update_state {
+                        match info.lag_days {
+                            Some(days) if days > 0 => format!("Обновить FFmpeg (+{days} дн.)"),
+                            _ => "Обновить FFmpeg".to_string(),
+                        }
+                    } else if self.ffmpeg_update_state == ToolUpdateState::UpToDate {
+                        "FFmpeg актуальна".to_string()
+                    } else {
+                        "Обновить FFmpeg".to_string()
+                    };
+                    let ff_tooltip = match &self.ffmpeg_update_state {
+                        ToolUpdateState::Outdated(info) => {
+                            Some(format!("Последняя версия FFmpeg: {}", info.latest))
+                        }
+                        _ => None,
+                    };
+                    let ff_enabled = !ff_busy
+                        && !ff_success
+                        && self.ffmpeg_update_state != ToolUpdateState::UpToDate;
+                    let (clicked, rect, _response) = tool_update_button(
+                        ui,
+                        &ff_text,
+                        ff_tooltip.as_deref(),
+                        self.ffmpeg_progress,
+                        self.ffmpeg_unpacking,
+                        ff_enabled,
+                        ff_success,
                     );
                     button_rects.push(rect);
                     if clicked {
@@ -1000,10 +1210,16 @@ impl BydloApp {
         if want_effects_toggle {
             self.effects_enabled = !self.effects_enabled;
         }
-        if want_yt_update && self.yt_update_available != Some(false) {
-            worker::spawn_ytdlp_update(&self.runtime, self.tx.clone(), ui.ctx().clone());
+        if want_yt_update {
+            self.yt_was_missing = self.yt_found == Some(false);
+            if self.yt_was_missing {
+                tools::spawn_ytdlp_install(&self.runtime, self.tx.clone(), ui.ctx().clone());
+            } else {
+                worker::spawn_ytdlp_update(&self.runtime, self.tx.clone(), ui.ctx().clone());
+            }
         }
-        if want_ffmpeg_update && self.ffmpeg_update_available != Some(false) {
+        if want_ffmpeg_update {
+            self.ffmpeg_was_missing = self.ffmpeg_found == Some(false);
             tools::spawn_ffmpeg_update(&self.runtime, self.tx.clone(), ui.ctx().clone());
         }
         if want_minimize {
@@ -1568,7 +1784,14 @@ impl eframe::App for BydloApp {
             self.maximized = maximized;
         }
         self.handle_edge_resize(ui);
+        let focused = ui.ctx().input(|i| i.focused);
+        self.check_focus_clipboard(focused);
         self.check_url_for_preview(ui.ctx());
+        let key = self.config_key_value();
+        if key != self.config_key {
+            self.config_key = key;
+            self.save_config();
+        }
         let animated = animated_accent(ui.ctx(), self.target_accent);
         theme::apply_accent_if_changed(ui.ctx(), animated);
         let animated_secondary = animated_color(
