@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{
-    CentralPanel, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Image, Key, Margin,
-    Panel, PointerButton, Pos2, Rect, ResizeDirection, RichText, ScrollArea, Sense,
+    CentralPanel, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
+    Margin, Panel, PointerButton, Pos2, Rect, ResizeDirection, RichText, ScrollArea, Sense,
     Stroke, StrokeKind, TextEdit, TextureHandle, Ui, ViewportCommand, pos2, vec2,
 };
 use tokio::runtime::Runtime;
@@ -13,11 +13,13 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use crate::models::{CookiesSource, DownloadSpec, DownloadTask, MediaInfo, Preset, TaskStatus, WorkerEvent};
 use crate::theme::{
     ACCENT, ACCENT_DARK, BG, BORDER, DANGER, DOT_BAD, DOT_OK, PANEL, SUCCESS, WARNING, WEAK_TEXT,
-    card_frame, lerp_color,
+    lerp_color,
 };
 use crate::widgets::{
-    animated_button, animated_button_width, animated_button_with_rect, pill, progress_bar,
-    short_text, status_dot,
+    animated_accent, animated_button, animated_button_width, animated_button_with_rect,
+    animated_color, card, card_with_status, cover_image, paint_window_glow, pill, placeholder_line,
+    progress_bar, segmented_control, shimmer_placeholder, short_text, static_placeholder,
+    status_dot,
 };
 use crate::{theme, tools, worker};
 
@@ -67,6 +69,11 @@ pub struct BydloApp {
     media_handle: Option<tokio::task::AbortHandle>,
     url_seen: String,
     url_changed_at: Instant,
+    target_accent: Color32,
+    media_accent: Color32,
+    media_thumbnail_pending: bool,
+    media_thumbnail_since: Option<Instant>,
+    task_entrance_seen: HashSet<u64>,
 }
 
 fn default_download_dir() -> PathBuf {
@@ -87,9 +94,9 @@ fn clipboard_url() -> Option<String> {
     }
 }
 
-fn status_color(status: TaskStatus) -> Color32 {
-    match status {
-        TaskStatus::Running => ACCENT,
+fn status_color(task: &DownloadTask) -> Color32 {
+    match task.status {
+        TaskStatus::Running => lerp_color(ACCENT, task.accent, 0.45),
         TaskStatus::Merging => WARNING,
         TaskStatus::Done => SUCCESS,
         TaskStatus::Failed => DANGER,
@@ -134,13 +141,17 @@ fn format_duration(secs: u64) -> String {
     }
 }
 
-fn decode_thumbnail(bytes: &[u8], ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
+fn decode_thumbnail(bytes: &[u8], ctx: &egui::Context, url: &str) -> Option<(TextureHandle, Color32)> {
     let img = image::load_from_memory(bytes).ok()?;
     let img = img.thumbnail(336, 189);
     let rgba = img.to_rgba8();
+    let accent = theme::dominant_accent(rgba.as_raw());
     let size = [rgba.width() as usize, rgba.height() as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Some(ctx.load_texture(format!("thumb-{url}"), image, egui::TextureOptions::default()))
+    Some((
+        ctx.load_texture(format!("thumb-{url}"), image, egui::TextureOptions::default()),
+        accent,
+    ))
 }
 
 fn edge_resize_at(viewport: Rect, pos: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
@@ -218,6 +229,11 @@ impl BydloApp {
             media_handle: None,
             url_seen: String::new(),
             url_changed_at: Instant::now(),
+            target_accent: ACCENT,
+            media_accent: ACCENT,
+            media_thumbnail_pending: false,
+            media_thumbnail_since: None,
+            task_entrance_seen: HashSet::new(),
         };
         if !app.url.is_empty() {
             app.push_log("Ссылка из буфера обмена автоматически подставлена в поле URL.".to_string());
@@ -238,6 +254,56 @@ impl BydloApp {
 
     fn task_mut(&mut self, id: u64) -> Option<&mut DownloadTask> {
         self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    fn reset_media_accent(&mut self) {
+        self.target_accent = ACCENT;
+        self.media_accent = ACCENT;
+    }
+
+    fn fill_tasks_from_preview(&mut self, url: &str, info: Option<MediaInfo>, accent: Option<Color32>) -> Vec<u64> {
+        let texture = self.media_texture.clone();
+        let mut changed: Vec<u64> = Vec::new();
+        for task in self.tasks.iter_mut() {
+            if task.url != url || task.status.is_terminal() {
+                continue;
+            }
+            if let Some(info) = &info {
+                if !info.channel.is_empty() {
+                    task.channel = info.channel.clone();
+                }
+                if info.duration_secs.is_some() {
+                    task.duration_secs = info.duration_secs;
+                }
+            }
+            if let Some(texture) = &texture {
+                let new_id = texture.id();
+                let old_id = task.texture.as_ref().map(|current| current.id());
+                if old_id != Some(new_id) {
+                    changed.push(task.id);
+                }
+                task.texture = Some(texture.clone());
+            }
+            if let Some(accent) = accent {
+                task.accent = accent;
+            }
+        }
+        changed
+    }
+
+    fn seed_task_cover_fades(&mut self, ctx: &egui::Context, changed: &[u64]) {
+        for id in changed {
+            let texture_id = self
+                .task_mut(*id)
+                .and_then(|task| task.texture.as_ref().map(|texture| texture.id()));
+            if let Some(texture_id) = texture_id {
+                ctx.animate_value_with_time(
+                    Id::unique(("task-cover-fade", *id, texture_id)),
+                    0.0,
+                    0.0,
+                );
+            }
+        }
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -339,24 +405,55 @@ impl BydloApp {
                 WorkerEvent::MediaInfo { url, info } => {
                     if url == self.media_url {
                         self.media_fetching = false;
+                        if self.media_texture.is_some() || info.thumbnail_url.trim().is_empty() {
+                            self.media_thumbnail_pending = false;
+                            self.media_thumbnail_since = None;
+                        } else {
+                            self.media_thumbnail_pending = true;
+                            self.media_thumbnail_since = Some(Instant::now());
+                        }
+                        let changed = self.fill_tasks_from_preview(
+                            &url,
+                            Some(info.clone()),
+                            if self.media_texture.is_some() {
+                                Some(self.media_accent)
+                            } else {
+                                None
+                            },
+                        );
+                        self.seed_task_cover_fades(ctx, &changed);
                         if url == self.url.trim() {
                             self.media_info = Some(info);
-                            self.media_texture = None;
                         }
                     }
                 }
                 WorkerEvent::ThumbnailBytes { url, bytes } => {
                     if url == self.media_url {
-                        if let Some(texture) = decode_thumbnail(&bytes, ctx, &url) {
-                            self.media_texture = Some(texture.clone());
-                            for task in self.tasks.iter_mut() {
-                                if task.url == url {
-                                    task.texture = Some(texture.clone());
-                                    if let Some(info) = &self.media_info {
-                                        task.channel = info.channel.clone();
-                                        task.duration_secs = info.duration_secs;
-                                    }
-                                }
+                        match decode_thumbnail(&bytes, ctx, &url) {
+                            Some((texture, accent)) => {
+                                self.media_texture = Some(texture);
+                                self.media_accent = accent;
+                                self.target_accent = accent;
+                                self.media_thumbnail_pending = false;
+                                self.media_thumbnail_since = None;
+                                ctx.animate_value_with_time(
+                                    Id::unique(("preview-fade", url.as_str())),
+                                    0.0,
+                                    0.0,
+                                );
+                                let changed = self.fill_tasks_from_preview(
+                                    &url,
+                                    self.media_info.clone(),
+                                    Some(accent),
+                                );
+                                self.seed_task_cover_fades(ctx, &changed);
+                            }
+                            None => {
+                                self.media_thumbnail_pending = false;
+                                self.media_thumbnail_since = None;
+                                self.push_log(
+                                    "Не удалось декодировать миниатюру видео.".to_string(),
+                                );
                             }
                         }
                     }
@@ -364,8 +461,11 @@ impl BydloApp {
                 WorkerEvent::MediaInfoFailed { url, message } => {
                     if url == self.media_url {
                         self.media_fetching = false;
+                        self.media_thumbnail_pending = false;
+                        self.media_thumbnail_since = None;
                         self.media_info = None;
                         self.media_texture = None;
+                        self.reset_media_accent();
                         self.push_log(format!("Не удалось получить информацию о видео: {message}"));
                     }
                 }
@@ -423,7 +523,11 @@ impl BydloApp {
             self.url_changed_at = Instant::now();
         }
         if !is_valid_url(&self.url) {
-            if !self.media_url.is_empty() || self.media_info.is_some() || self.media_fetching {
+            if !self.media_url.is_empty()
+                || self.media_info.is_some()
+                || self.media_fetching
+                || self.media_thumbnail_pending
+            {
                 if let Some(handle) = self.media_handle.take() {
                     handle.abort();
                 }
@@ -431,6 +535,9 @@ impl BydloApp {
                 self.media_info = None;
                 self.media_texture = None;
                 self.media_fetching = false;
+                self.media_thumbnail_pending = false;
+                self.media_thumbnail_since = None;
+                self.reset_media_accent();
             }
             return;
         }
@@ -450,6 +557,9 @@ impl BydloApp {
         self.media_info = None;
         self.media_texture = None;
         self.media_fetching = true;
+        self.media_thumbnail_pending = true;
+        self.media_thumbnail_since = Some(Instant::now());
+        self.reset_media_accent();
         let proxy = if self.proxy_enabled {
             Some(self.proxy.trim().to_string())
         } else {
@@ -516,6 +626,7 @@ impl BydloApp {
                 task.duration_secs = info.duration_secs;
             }
             task.texture = self.media_texture.clone();
+            task.accent = self.media_accent;
         }
         self.tasks.push(task);
         let handle = worker::spawn_download(&self.runtime, self.tx.clone(), ctx.clone(), spec);
@@ -744,7 +855,7 @@ impl BydloApp {
 
     fn ui_new_download(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        card_frame().show(ui, |ui| {
+        card(theme::current_accent(&ctx)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Новая загрузка").strong().size(15.0));
                 let status = self.status_line.clone();
@@ -778,14 +889,17 @@ impl BydloApp {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label("Пресет:");
-                ComboBox::from_id_salt("preset")
-                    .selected_text(self.preset.label())
-                    .width(280.0)
-                    .show_ui(ui, |ui| {
-                        for preset in Preset::all() {
-                            ui.selectable_value(&mut self.preset, preset, preset.label());
-                        }
-                    });
+                let labels: Vec<&str> = Preset::all().iter().map(|preset| preset.label()).collect();
+                let selected = Preset::all()
+                    .iter()
+                    .position(|preset| *preset == self.preset)
+                    .unwrap_or(0);
+                if let Some(index) = segmented_control(ui, Id::unique("preset-segment"), &labels, selected) {
+                    self.preset = Preset::all()[index];
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
                 ui.label("Папка:");
                 ui.label(
                     RichText::new(short_text(&self.dest_dir.display().to_string(), 44))
@@ -825,15 +939,58 @@ impl BydloApp {
     }
 
     fn ui_preview(&mut self, ui: &mut Ui) -> bool {
-        if self.media_fetching && self.media_info.is_none() {
+        if self.media_thumbnail_pending {
+            if let Some(since) = self.media_thumbnail_since {
+                if since.elapsed() > Duration::from_secs(15) {
+                    self.media_thumbnail_pending = false;
+                    self.media_thumbnail_since = None;
+                }
+            }
+        }
+        let loading = self.media_fetching || self.media_thumbnail_pending;
+        if loading {
             if !is_valid_url(&self.url) {
                 return false;
             }
+            ui.ctx().request_repaint();
+            let time = ui.ctx().input(|i| i.time) as f32;
+            let accent = theme::current_accent(ui.ctx());
+            let info = self.media_info.clone();
             ui.add_space(10.0);
-            card_frame().show(ui, |ui| {
+            card(accent).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Загрузка информации о видео…").color(WEAK_TEXT));
+                    shimmer_placeholder(ui, vec2(168.0, 94.5), accent, time);
+                    ui.vertical(|ui| {
+                        if let Some(info) = &info {
+                            ui.label(RichText::new(info.title.clone()).strong().size(14.0));
+                            let mut meta: Vec<String> = Vec::new();
+                            if !info.channel.is_empty() {
+                                meta.push(info.channel.clone());
+                            }
+                            if let Some(secs) = info.duration_secs {
+                                meta.push(format_duration(secs));
+                            }
+                            if !meta.is_empty() {
+                                ui.label(
+                                    RichText::new(meta.join(" • ")).size(12.0).color(WEAK_TEXT),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Загрузка миниатюры…").size(12.0).color(WEAK_TEXT),
+                            );
+                        } else {
+                            placeholder_line(ui, 190.0);
+                            ui.add_space(6.0);
+                            placeholder_line(ui, 120.0);
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Загрузка информации о видео…")
+                                    .size(12.0)
+                                    .color(WEAK_TEXT),
+                            );
+                        }
+                    });
                 });
             });
             return true;
@@ -843,13 +1000,18 @@ impl BydloApp {
         };
         ui.add_space(10.0);
         let texture = self.media_texture.clone();
-        card_frame().show(ui, |ui| {
+        let accent = theme::current_accent(ui.ctx());
+        let media_url = self.media_url.clone();
+        let backing = self.media_accent;
+        card(accent).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(tex) = &texture {
-                    ui.add(
-                        Image::from_texture(egui::load::SizedTexture::new(tex.id(), vec2(168.0, 94.5)))
-                            .corner_radius(CornerRadius::same(8)),
-                    );
+                    let fade = ui
+                        .ctx()
+                        .animate_value_with_time(Id::unique(("preview-fade", media_url.as_str())), 1.0, 0.35);
+                    cover_image(ui, tex, vec2(168.0, 94.5), backing, fade);
+                } else {
+                    static_placeholder(ui, vec2(168.0, 94.5), accent);
                 }
                 ui.vertical(|ui| {
                     ui.label(RichText::new(info.title.clone()).strong().size(14.0));
@@ -886,7 +1048,7 @@ impl BydloApp {
         }
         ui.add_space(8.0);
         if self.tasks.is_empty() {
-            card_frame().show(ui, |ui| {
+            card(theme::current_accent(ui.ctx())).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(10.0);
                     ui.label(
@@ -905,9 +1067,29 @@ impl BydloApp {
                 continue;
             };
             let mut action: Option<TaskAction> = None;
-            card_frame().show(ui, |ui| {
+            if !self.task_entrance_seen.contains(&id) {
+                self.task_entrance_seen.insert(id);
+                ui.ctx()
+                    .animate_value_with_time(Id::unique(("task-entrance", id)), 0.0, 0.0);
+            }
+            let entrance = ui
+                .ctx()
+                .animate_value_with_time(Id::unique(("task-entrance", id)), 1.0, 0.35);
+            let task_accent = task_ref.accent;
+            let task_status_color = animated_color(
+                ui.ctx(),
+                Id::unique(("task-status", id)),
+                status_color(task_ref),
+                0.25,
+            );
+            ui.scope(|ui| {
+                if entrance < 0.999 {
+                    ui.multiply_opacity(entrance.clamp(0.0, 1.0));
+                    ui.add_space((1.0 - entrance.clamp(0.0, 1.0)) * 10.0);
+                }
+                card_with_status(task_accent, task_status_color).show(ui, |ui| {
                 let task = task_ref;
-                let color = status_color(task.status);
+                let color = task_status_color;
                 ui.horizontal(|ui| {
                     status_dot(ui, color);
                     ui.label(RichText::new(short_text(&task.title, 72)).strong().size(14.0));
@@ -931,10 +1113,12 @@ impl BydloApp {
                 if let Some(tex) = &task.texture {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.add(
-                            Image::from_texture(egui::load::SizedTexture::new(tex.id(), vec2(112.0, 63.0)))
-                                .corner_radius(CornerRadius::same(8)),
+                        let fade = ui.ctx().animate_value_with_time(
+                            Id::unique(("task-cover-fade", task.id, tex.id())),
+                            1.0,
+                            0.35,
                         );
+                        cover_image(ui, tex, vec2(112.0, 63.0), task.accent, fade);
                         ui.vertical(|ui| {
                             if !task.channel.is_empty() {
                                 ui.label(
@@ -958,9 +1142,12 @@ impl BydloApp {
                         ui.add_space(4.0);
                         progress_bar(
                             ui,
-                            ui.scope_id().with(("progress", task.id)),
+                            Id::unique(("task-progress", task.id)),
                             task.percent / 100.0,
                             task.status == TaskStatus::Merging,
+                            color,
+                            task.accent,
+                            task.status == TaskStatus::Running,
                         );
                         ui.horizontal(|ui| {
                             ui.label(format!("{:.1}%", task.percent));
@@ -1021,6 +1208,7 @@ impl BydloApp {
                         });
                     }
                 }
+                });
             });
             if let Some(found) = action {
                 actions.push(found);
@@ -1100,11 +1288,16 @@ impl eframe::App for BydloApp {
         }
         self.handle_edge_resize(ui);
         self.check_url_for_preview(ui.ctx());
+        let animated = animated_accent(ui.ctx(), self.target_accent);
+        theme::apply_accent_if_changed(ui.ctx(), animated);
         self.ui_titlebar(ui);
         if self.logs_open {
             self.show_logs_panel(ui);
         }
-        let merging = self.tasks.iter().any(|t| t.status == TaskStatus::Merging);
+        let active_download = self
+            .tasks
+            .iter()
+            .any(|t| t.status == TaskStatus::Running || t.status == TaskStatus::Merging);
         let viewport_w = ui.ctx().input(|i| i.viewport_rect()).width();
         let avail_w = (viewport_w - 40.0).max(0.0);
         let content_w = avail_w.min(1100.0);
@@ -1113,7 +1306,8 @@ impl eframe::App for BydloApp {
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                paint_window_glow(ui, ui.max_rect(), theme::current_accent(ui.ctx()));
+                ui.horizontal_top(|ui| {
                     ui.add_space(side);
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
@@ -1128,8 +1322,8 @@ impl eframe::App for BydloApp {
                     });
                 });
             });
-        if merging {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        if active_download {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
     }
 

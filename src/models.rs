@@ -119,6 +119,7 @@ pub struct DownloadTask {
     pub channel: String,
     pub duration_secs: Option<u64>,
     pub texture: Option<egui::TextureHandle>,
+    pub accent: egui::Color32,
 }
 
 impl DownloadTask {
@@ -140,6 +141,7 @@ impl DownloadTask {
             channel: String::new(),
             duration_secs: None,
             texture: None,
+            accent: crate::theme::ACCENT,
         }
     }
 }
