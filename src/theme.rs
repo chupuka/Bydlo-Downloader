@@ -243,6 +243,16 @@ pub fn dominant_accent(rgba: &[u8]) -> Color32 {
     ))
 }
 
+pub fn complementary(accent: Color32) -> Color32 {
+    let accent = opaque(accent);
+    let (hue, saturation, value) = rgb_to_hsv(accent.r(), accent.g(), accent.b());
+    hsv_to_color(
+        (hue + 180.0) % 360.0,
+        saturation.clamp(0.45, 1.0),
+        value.clamp(0.5, 1.0),
+    )
+}
+
 fn widget_visuals(
     bg_fill: Color32,
     weak_bg_fill: Color32,
@@ -273,10 +283,26 @@ pub fn apply_fonts(ctx: &Context) {
             "segoe-bold".to_string(),
             std::sync::Arc::new(egui::FontData::from_owned(bold)),
         );
-        defs.families.insert(
-            egui::FontFamily::Proportional,
-            vec!["segoe".to_string(), "segoe-bold".to_string()],
-        );
+        let mut proportional = vec!["segoe".to_string(), "segoe-bold".to_string()];
+        let japanese_path = [r"C:\Windows\Fonts\YuGothR.ttc", r"C:\Windows\Fonts\meiryo.ttc"]
+            .iter()
+            .find_map(|path| std::fs::read(path).ok());
+        if let Some(bytes) = japanese_path {
+            defs.font_data
+                .insert("yu-gothic".to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            proportional.push("yu-gothic".to_string());
+        }
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\msyh.ttc") {
+            defs.font_data
+                .insert("msyh".to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            proportional.push("msyh".to_string());
+        }
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
+            defs.font_data
+                .insert("segui-emoji".to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            proportional.push("segui-emoji".to_string());
+        }
+        defs.families.insert(egui::FontFamily::Proportional, proportional);
         defs.families.insert(
             egui::FontFamily::Monospace,
             vec!["segoe".to_string(), "segoe-bold".to_string()],

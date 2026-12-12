@@ -353,6 +353,7 @@ async fn run_download(tx: Sender<WorkerEvent>, ctx: egui::Context, spec: Downloa
         "--print".to_string(),
         "after_move:FINAL_PATH:%(filepath)s".to_string(),
         "--no-playlist".to_string(),
+        "--force-ipv4".to_string(),
         "--windows-filenames".to_string(),
         "-P".to_string(),
         spec.dest_dir.to_string_lossy().into_owned(),
@@ -680,6 +681,22 @@ pub fn spawn_download(
     spec: DownloadSpec,
 ) -> tokio::task::AbortHandle {
     rt.spawn(async move {
+        run_download(tx, ctx, spec).await;
+    })
+    .abort_handle()
+}
+
+pub fn spawn_retry_download(
+    rt: &tokio::runtime::Runtime,
+    tx: Sender<WorkerEvent>,
+    ctx: egui::Context,
+    spec: DownloadSpec,
+) -> tokio::task::AbortHandle {
+    rt.spawn(async move {
+        let program = find_program("yt-dlp");
+        let mut cmd = base_command(&program);
+        cmd.arg("--rm-cache-dir");
+        let _ = cmd.output().await;
         run_download(tx, ctx, spec).await;
     })
     .abort_handle()

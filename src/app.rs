@@ -79,6 +79,7 @@ pub struct BydloApp {
     media_thumbnail_pending: bool,
     media_thumbnail_since: Option<Instant>,
     task_entrance_seen: HashSet<u64>,
+    effects_enabled: bool,
 }
 
 fn default_download_dir() -> PathBuf {
@@ -241,6 +242,7 @@ impl BydloApp {
             media_thumbnail_pending: false,
             media_thumbnail_since: None,
             task_entrance_seen: HashSet::new(),
+            effects_enabled: true,
         };
         if !app.url.is_empty() {
             app.push_log("Ссылка из буфера обмена автоматически подставлена в поле URL.".to_string());
@@ -719,7 +721,7 @@ impl BydloApp {
         task.texture = texture;
         task.accent = accent;
         self.tasks.push(task);
-        let handle = worker::spawn_download(&self.runtime, self.tx.clone(), ctx.clone(), spec);
+        let handle = worker::spawn_retry_download(&self.runtime, self.tx.clone(), ctx.clone(), spec);
         self.handles.insert(new_id, handle);
         self.push_log(format!("Повторная загрузка #{new_id} (из #{id}): {url}"));
     }
@@ -820,6 +822,8 @@ impl BydloApp {
         let mut want_minimize = false;
         let mut want_maximize = false;
         let mut want_close = false;
+        let mut want_effects_toggle = false;
+        let effects_on = self.effects_enabled;
         let maximized = self.maximized;
         let panel_inner = Panel::top("titlebar")
             .frame(
@@ -915,9 +919,18 @@ impl BydloApp {
                     if clicked {
                         want_ffmpeg_update = true;
                     }
+                    let (clicked, rect) =
+                        animated_button_with_rect(ui, "Эффекты", effects_on, true);
+                    button_rects.push(rect);
+                    if clicked {
+                        want_effects_toggle = true;
+                    }
                 });
             });
         self.handle_titlebar_drag(ui, panel_inner.response.rect, &button_rects);
+        if want_effects_toggle {
+            self.effects_enabled = !self.effects_enabled;
+        }
         if want_yt_update && self.yt_update_available != Some(false) {
             worker::spawn_ytdlp_update(&self.runtime, self.tx.clone(), ui.ctx().clone());
         }
@@ -939,7 +952,7 @@ impl BydloApp {
 
     fn ui_new_download(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        card(theme::current_accent(&ctx)).show(ui, |ui| {
+        card(theme::current_accent(&ctx), self.effects_enabled).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Новая загрузка").strong().size(15.0));
                 let status = self.status_line.clone();
@@ -1046,7 +1059,7 @@ impl BydloApp {
             let accent = theme::current_accent(ui.ctx());
             let info = self.media_info.clone();
             ui.add_space(10.0);
-            card(accent).show(ui, |ui| {
+            card(accent, self.effects_enabled).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     shimmer_placeholder(ui, vec2(168.0, 94.5), accent, time);
                     ui.vertical(|ui| {
@@ -1092,13 +1105,13 @@ impl BydloApp {
         let accent = theme::current_accent(ui.ctx());
         let media_url = self.media_url.clone();
         let backing = self.media_accent;
-        card(accent).show(ui, |ui| {
+        card(accent, self.effects_enabled).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(tex) = &texture {
                     let fade = ui
                         .ctx()
                         .animate_value_with_time(Id::unique(("preview-fade", media_url.as_str())), 1.0, 0.35);
-                    cover_image(ui, tex, vec2(168.0, 94.5), backing, fade);
+                    cover_image(ui, tex, vec2(168.0, 94.5), backing, fade, self.effects_enabled);
                 } else {
                     static_placeholder(ui, vec2(168.0, 94.5), accent);
                 }
@@ -1158,7 +1171,7 @@ impl BydloApp {
         }
         ui.add_space(8.0);
         if self.tasks.is_empty() {
-            card(theme::current_accent(ui.ctx())).show(ui, |ui| {
+            card(theme::current_accent(ui.ctx()), self.effects_enabled).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(10.0);
                     ui.label(
@@ -1186,6 +1199,7 @@ impl BydloApp {
                 .ctx()
                 .animate_value_with_time(Id::unique(("task-entrance", id)), 1.0, 0.35);
             let task_accent = task_ref.accent;
+            let effects_enabled = self.effects_enabled;
             let task_status_color = animated_color(
                 ui.ctx(),
                 Id::unique(("task-status", id)),
@@ -1197,7 +1211,7 @@ impl BydloApp {
                     ui.multiply_opacity(entrance.clamp(0.0, 1.0));
                     ui.add_space((1.0 - entrance.clamp(0.0, 1.0)) * 10.0);
                 }
-                card_with_status(task_accent, task_status_color).show(ui, |ui| {
+                card_with_status(task_accent, task_status_color, effects_enabled).show(ui, |ui| {
                 let task = task_ref;
                 let color = task_status_color;
                 ui.horizontal(|ui| {
@@ -1228,7 +1242,7 @@ impl BydloApp {
                             1.0,
                             0.35,
                         );
-                        cover_image(ui, tex, vec2(112.0, 63.0), task.accent, fade);
+                        cover_image(ui, tex, vec2(112.0, 63.0), task.accent, fade, effects_enabled);
                         ui.vertical(|ui| {
                             if !task.channel.is_empty() {
                                 ui.label(
@@ -1258,6 +1272,7 @@ impl BydloApp {
                             color,
                             task.accent,
                             task.status == TaskStatus::Running,
+                            effects_enabled,
                         );
                         ui.horizontal(|ui| {
                             ui.label(format!("{:.1}%", task.percent));
@@ -1516,7 +1531,7 @@ impl eframe::App for BydloApp {
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
-                paint_window_glow(ui, ui.max_rect(), theme::current_accent(ui.ctx()));
+                paint_window_glow(ui, ui.max_rect(), theme::current_accent(ui.ctx()), self.effects_enabled);
                 ui.horizontal_top(|ui| {
                     ui.add_space(side);
                     ui.vertical(|ui| {
@@ -1532,6 +1547,9 @@ impl eframe::App for BydloApp {
                     });
                 });
             });
+        if self.effects_enabled {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
         if active_download {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }

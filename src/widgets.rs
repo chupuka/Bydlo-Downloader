@@ -6,7 +6,7 @@ use egui::{
 
 use crate::theme::{
     BORDER, BORDER_STRONG, CARD, CARD_ALT, TEXT, WEAK_TEXT, accent_dark, accent_light, card_frame,
-    current_accent, lerp_color,
+    complementary, current_accent, lerp_color,
 };
 
 pub fn animated_button_width(ui: &Ui, text: &str) -> f32 {
@@ -215,7 +215,130 @@ fn soft_edge_glow(base: Rect, radius: f32, margin: f32, color: Color32) -> Mesh 
     })
 }
 
-fn card_surface_shape(rect: Rect, accent: Color32, status: Option<Color32>) -> egui::Shape {
+fn perimeter_glint_mesh(rect: Rect, radius: f32, color: Color32, time: f32) -> Mesh {
+    let radius = radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    let mut points: Vec<(egui::Pos2, Vec2)> = Vec::new();
+    let push = |points: &mut Vec<(egui::Pos2, Vec2)>, pos: egui::Pos2, normal: Vec2| {
+        points.push((pos, normal));
+    };
+    let top_n = ((rect.width() - radius * 2.0) / 26.0).ceil().max(2.0) as usize;
+    let side_n = ((rect.height() - radius * 2.0) / 26.0).ceil().max(2.0) as usize;
+    for i in 0..top_n {
+        let t = i as f32 / top_n as f32;
+        push(
+            &mut points,
+            pos2(rect.left() + radius + (rect.width() - radius * 2.0) * t, rect.top()),
+            vec2(0.0, 1.0),
+        );
+    }
+    let corners = [
+        (pos2(rect.right() - radius, rect.top() + radius), -90.0f32),
+        (pos2(rect.right() - radius, rect.bottom() - radius), 0.0),
+        (pos2(rect.left() + radius, rect.bottom() - radius), 90.0),
+        (pos2(rect.left() + radius, rect.top() + radius), 180.0),
+    ];
+    for (ci, (center, start)) in corners.iter().enumerate() {
+        for step in 0..6 {
+            let angle = (start + step as f32 * 15.0).to_radians();
+            let radial = vec2(angle.cos(), angle.sin());
+            push(&mut points, *center + radial * radius, -radial);
+        }
+        match ci {
+            0 => {
+                for i in 0..side_n {
+                    let t = i as f32 / side_n as f32;
+                    push(
+                        &mut points,
+                        pos2(rect.right(), rect.top() + radius + (rect.height() - radius * 2.0) * t),
+                        vec2(-1.0, 0.0),
+                    );
+                }
+            }
+            1 => {
+                for i in 0..top_n {
+                    let t = i as f32 / top_n as f32;
+                    push(
+                        &mut points,
+                        pos2(rect.right() - radius - (rect.width() - radius * 2.0) * t, rect.bottom()),
+                        vec2(0.0, -1.0),
+                    );
+                }
+            }
+            2 => {
+                for i in 0..side_n {
+                    let t = i as f32 / side_n as f32;
+                    push(
+                        &mut points,
+                        pos2(rect.left(), rect.bottom() - radius - (rect.height() - radius * 2.0) * t),
+                        vec2(1.0, 0.0),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let count = points.len();
+    if count < 3 {
+        return Mesh {
+            indices: Vec::new(),
+            vertices: Vec::new(),
+            texture_id: TextureId::default(),
+        };
+    }
+    let mut cumulative = vec![0.0f32; count + 1];
+    for i in 0..count {
+        let next = points[(i + 1) % count].0;
+        cumulative[i + 1] = cumulative[i] + (next - points[i].0).length();
+    }
+    let total = cumulative[count].max(1.0);
+    let head = (time * 150.0).rem_euclid(total);
+    let glow_at = |s: f32| -> f32 {
+        let d_main = (s - head).abs().min(total - (s - head).abs());
+        let g_main = (1.0 - d_main / 110.0).clamp(0.0, 1.0);
+        let opposite = (head + total * 0.5) % total;
+        let d_second = (s - opposite).abs().min(total - (s - opposite).abs());
+        let g_second = (1.0 - d_second / 80.0).clamp(0.0, 1.0);
+        (g_main * g_main + 0.35 * g_second * g_second).min(1.0)
+    };
+    let mut vertices: Vec<egui::epaint::Vertex> = Vec::with_capacity(count * 2);
+    for i in 0..count {
+        let (pos, normal) = points[i];
+        let glow = glow_at(cumulative[i]);
+        vertices.push(egui::epaint::Vertex::untextured(
+            pos + normal * 0.75,
+            with_alpha(color, 175.0 * glow),
+        ));
+        vertices.push(egui::epaint::Vertex::untextured(
+            pos + normal * 2.75,
+            with_alpha(color, 55.0 * glow),
+        ));
+    }
+    let mut indices: Vec<u32> = Vec::with_capacity(count * 6);
+    for i in 0..count {
+        let next = (i + 1) % count;
+        let a = (i * 2) as u32;
+        let b = a + 1;
+        let c = (next * 2) as u32;
+        let d = c + 1;
+        indices.extend_from_slice(&[a, b, c, b, d, c]);
+    }
+    Mesh {
+        indices,
+        vertices,
+        texture_id: TextureId::default(),
+    }
+}
+
+fn card_surface_shape(
+    rect: Rect,
+    accent: Color32,
+    status: Option<Color32>,
+    effects: bool,
+    time: f32,
+) -> egui::Shape {
     let mut top = lerp_color(CARD, Color32::WHITE, 0.045);
     let mut bottom = lerp_color(CARD, Color32::BLACK, 0.06);
     if let Some(status) = status {
@@ -248,26 +371,37 @@ fn card_surface_shape(rect: Rect, accent: Color32, status: Option<Color32>) -> e
             status.unwrap_or(accent),
         ))));
     }
+    if effects && rect.width() > 44.0 && rect.height() > 24.0 {
+        shapes.push(egui::Shape::Mesh(std::sync::Arc::new(perimeter_glint_mesh(
+            rect,
+            10.0,
+            status.unwrap_or_else(|| accent_light(accent)),
+            time,
+        ))));
+    }
     egui::Shape::Vec(shapes)
 }
 
 pub struct Card {
     accent: Color32,
     status: Option<Color32>,
+    effects: bool,
 }
 
 impl Card {
-    pub fn new(accent: Color32) -> Self {
+    pub fn new(accent: Color32, effects: bool) -> Self {
         Self {
             accent,
             status: None,
+            effects,
         }
     }
 
-    pub fn with_status(accent: Color32, status: Color32) -> Self {
+    pub fn with_status(accent: Color32, status: Color32, effects: bool) -> Self {
         Self {
             accent,
             status: Some(status),
+            effects,
         }
     }
 
@@ -286,43 +420,100 @@ impl Card {
             .frame
             .widget_rect(prepared.content_ui.min_rect());
         if ui.is_rect_visible(rect) {
-            ui.painter()
-                .set(background, card_surface_shape(rect, self.accent, self.status));
+            let time = if self.effects {
+                ui.ctx().input(|i| i.time as f32)
+            } else {
+                0.0
+            };
+            ui.painter().set(
+                background,
+                card_surface_shape(rect, self.accent, self.status, self.effects, time),
+            );
         }
         let response = prepared.end(ui);
         egui::InnerResponse::new(ret, response)
     }
 }
 
-pub fn card(accent: Color32) -> Card {
-    Card::new(accent)
+pub fn card(accent: Color32, effects: bool) -> Card {
+    Card::new(accent, effects)
 }
 
-pub fn card_with_status(accent: Color32, status: Color32) -> Card {
-    Card::with_status(accent, status)
+pub fn card_with_status(accent: Color32, status: Color32, effects: bool) -> Card {
+    Card::with_status(accent, status, effects)
 }
 
-pub fn paint_window_glow(ui: &Ui, rect: Rect, accent: Color32) {
+pub fn paint_window_glow(ui: &Ui, rect: Rect, accent: Color32, effects: bool) {
     if rect.width() < 48.0 || rect.height() < 48.0 {
         return;
     }
-    let band_height = rect.height() * 0.52;
-    let region = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + band_height));
-    let center = pos2(
-        rect.left() + rect.width() * 0.46,
-        rect.top() - rect.height() * 0.04,
-    );
-    let radius_x = rect.width() * 0.6;
-    let radius_y = band_height * 1.08;
-    let nx = ((rect.width() / 44.0).ceil() as usize).clamp(16, 36);
-    let mesh = grid_mesh(region, nx, 14, |pos| {
-        let dx = (pos.x - center.x) / radius_x;
-        let dy = (pos.y - center.y) / radius_y;
+    let time = if effects {
+        ui.ctx().input(|i| i.time as f32)
+    } else {
+        0.0
+    };
+    let indigo = Color32::from_rgb(70, 52, 168);
+    let orbs = [
+        (
+            accent,
+            35.0,
+            (0.30, 0.12),
+            (0.10, 0.06),
+            (0.11, 0.17),
+            (0.55, 0.65),
+            0.0,
+        ),
+        (
+            complementary(accent),
+            25.0,
+            (0.78, 0.30),
+            (-0.08, 0.08),
+            (0.13, 0.09),
+            (0.48, 0.55),
+            2.1,
+        ),
+        (
+            indigo,
+            22.0,
+            (0.55, 0.85),
+            (0.06, -0.05),
+            (0.07, 0.12),
+            (0.50, 0.55),
+            4.0,
+        ),
+    ];
+    let painter = ui.painter();
+    for (color, alpha, base, drift, freq, radius, phase) in orbs {
+        let center = pos2(
+            rect.left()
+                + rect.width() * (base.0 + drift.0 * (time * freq.0 + phase).sin()),
+            rect.top()
+                + rect.height() * (base.1 + drift.1 * (time * freq.1 + phase * 1.7).cos()),
+        );
+        let radius_x = rect.width() * radius.0;
+        let radius_y = rect.height() * radius.1;
+        let nx = ((rect.width() / 36.0).ceil() as usize).clamp(20, 40);
+        let ny = ((rect.height() / 36.0).ceil() as usize).clamp(12, 28);
+        let mesh = grid_mesh(rect, nx, ny, |pos| {
+            let dx = (pos.x - center.x) / radius_x;
+            let dy = (pos.y - center.y) / radius_y;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let falloff = (1.0 - distance).clamp(0.0, 1.0);
+            with_alpha(color, alpha * falloff * falloff)
+        });
+        painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+    }
+    let pattern_nx = ((rect.width() / 12.0).ceil() as usize).clamp(60, 120);
+    let pattern_ny = ((rect.height() / 12.0).ceil() as usize).clamp(36, 80);
+    let pattern = grid_mesh(rect, pattern_nx, pattern_ny, |pos| {
+        let cell = 26.0f32;
+        let dx = ((pos.x - rect.left()) % cell + cell) % cell - cell * 0.5;
+        let dy = ((pos.y - rect.top()) % cell + cell) % cell - cell * 0.5;
         let distance = (dx * dx + dy * dy).sqrt();
-        let falloff = (1.0 - distance).clamp(0.0, 1.0);
-        with_alpha(accent, 24.0 * falloff * falloff)
+        let falloff = smooth01(1.0 - distance / 2.4);
+        with_alpha(Color32::WHITE, 9.0 * falloff)
     });
-    ui.painter().add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+    painter.add(egui::Shape::Mesh(std::sync::Arc::new(pattern)));
 }
 
 fn diagonal_glint_mesh(
@@ -414,12 +605,29 @@ pub fn cover_image(
     size: Vec2,
     accent: Color32,
     opacity: f32,
+    effects: bool,
 ) -> Rect {
     let (rect, _response) = ui.allocate_exact_size(size, Sense::hover());
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity > 0.003 {
         let glow_rect = Rect::from_min_size(rect.min + vec2(0.0, 3.0), size);
-        let glow = soft_edge_glow(glow_rect, 8.0, 10.0, with_alpha(accent, 104.0 * opacity));
+        let pulse = if effects {
+            let t = ui.ctx().input(|i| i.time as f32);
+            0.82 + 0.18 * (t * 2.0).sin()
+        } else {
+            1.0
+        };
+        if effects {
+            let outer = soft_edge_glow(glow_rect, 8.0, 18.0, with_alpha(accent, 44.0 * opacity * pulse));
+            ui.painter()
+                .add(egui::Shape::Mesh(std::sync::Arc::new(outer)));
+        }
+        let glow = soft_edge_glow(
+            glow_rect,
+            8.0,
+            10.0,
+            with_alpha(accent, 104.0 * opacity * pulse),
+        );
         ui.painter()
             .add(egui::Shape::Mesh(std::sync::Arc::new(glow)));
     }
@@ -579,6 +787,7 @@ pub fn segmented_control(ui: &mut Ui, id: Id, labels: &[&str], selected: usize) 
     clicked
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn progress_bar(
     ui: &mut Ui,
     id: Id,
@@ -587,6 +796,7 @@ pub fn progress_bar(
     fill: Color32,
     glow: Color32,
     running: bool,
+    effects: bool,
 ) {
     let width = ui.available_width().max(10.0);
     let (rect, _response) = ui.allocate_exact_size(vec2(width, 8.0), Sense::hover());
@@ -650,6 +860,24 @@ pub fn progress_bar(
                 let glare = Color32::from_rgba_unmultiplied(255, 255, 255, 66);
                 let glint = diagonal_glint_mesh(fill_rect, 4.0, time, glare, 0.38, 0.5);
                 painter.add(egui::Shape::Mesh(std::sync::Arc::new(glint)));
+                if effects {
+                    let wave_color =
+                        Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), 42);
+                    let wave = diagonal_glint_mesh(fill_rect, 4.0, time, wave_color, 0.22, -0.35);
+                    painter.add(egui::Shape::Mesh(std::sync::Arc::new(wave)));
+                    let spot_w = 22.0f32.min(fill_rect.width());
+                    let spot = Rect::from_min_max(
+                        pos2(fill_rect.right() - spot_w, fill_rect.top()),
+                        fill_rect.max,
+                    );
+                    let spot_glow = soft_edge_glow(
+                        spot,
+                        4.0,
+                        7.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 120),
+                    );
+                    painter.add(egui::Shape::Mesh(std::sync::Arc::new(spot_glow)));
+                }
             }
         }
     }
